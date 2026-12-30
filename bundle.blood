@@ -54,13 +54,21 @@ priv struct EntryLoc {
     pub entry_idx: u64,
 }
 
-@derive(Copy, Eq)
-priv enum PatternKey {
-    Root,
-    Msg { res_idx: u64, entry_idx: u64 },
-    MsgAttr { res_idx: u64, entry_idx: u64, attr_idx: u64 },
-    Term { res_idx: u64, entry_idx: u64 },
-    TermAttr { res_idx: u64, entry_idx: u64, attr_idx: u64 },
+/// Compact 64-bit cycle-detection key packing `(tag: 4b, res_idx: 12b, entry_idx: 24b, attr_idx: 24b)`.
+/// `0u64` represents `Root`. Replaces a 32-byte enum so `[u64; 8]` is 64B instead of 256B.
+priv const KEY_ROOT: u64 = 0u64
+priv const KEY_TAG_MSG: u64 = 1u64
+priv const KEY_TAG_MSG_ATTR: u64 = 2u64
+priv const KEY_TAG_TERM: u64 = 3u64
+priv const KEY_TAG_TERM_ATTR: u64 = 4u64
+
+@inline
+@overflow(wrap)
+priv fn pack_pattern_key(tag: u64, res_idx: u64, entry_idx: u64, attr_idx: u64) -> u64 {
+    (tag << 60u64)
+        | ((res_idx & 0x0fffu64) << 48u64)
+        | ((entry_idx & 0x00ff_ffffu64) << 24u64)
+        | (attr_idx & 0x00ff_ffffu64)
 }
 
 /// Parsed localization resource ready to be added to one or more `FluentBundle` instances.
@@ -82,14 +90,21 @@ pub fn FluentResource.from_str_with_errors(source: str) -> (FluentResource, Vec<
     (FluentResource { resource: move parsed.resource }, move parsed.errors)
 }
 
+priv const TERMS_INLINE_MAX: u64 = 8u64
+priv const TERMS_PROMOTED: u64 = 9u64
+
 /// Collection of localization messages, terms, and functions for a locale.
 pub struct FluentBundle {
     pub locales: Vec<Locale>,
     priv primary_loc: Locale,
-    priv cardinal_rules: PluralRules,
-    priv ordinal_rules: PluralRules,
+    priv cardinal_kind: CardinalRuleKind,
+    priv ordinal_kind: OrdinalRuleKind,
+    priv sip_key: std.crypto.SipKey,
     priv resources: Vec<Resource>,
     priv messages: std.SecureMap<str, EntryLoc>,
+    priv term_inline_keys: [str; 8],
+    priv term_inline_locs: [EntryLoc; 8],
+    priv term_inline_len: u64,
     priv terms: std.SecureMap<str, EntryLoc>,
     priv functions: std.SecureMap<str, FluentFn>,
     pub use_isolating: bool = true,
@@ -132,15 +147,19 @@ priv fn FluentBundle.from_locales(move locales: Vec<Locale>, key: std.crypto.Sip
     } else {
         locales[0u64].clone()
     }
-    let cardinal_rules: PluralRules = PluralRules.from_locale(primary_loc, PluralRuleType.Cardinal)
-    let ordinal_rules: PluralRules = PluralRules.from_locale(primary_loc, PluralRuleType.Ordinal)
+    let cardinal_kind: CardinalRuleKind = classify_cardinal(primary_loc)
+    let ordinal_kind: OrdinalRuleKind = classify_ordinal(primary_loc)
     FluentBundle {
         locales: move locales,
         primary_loc: move primary_loc,
-        cardinal_rules: move cardinal_rules,
-        ordinal_rules: move ordinal_rules,
+        cardinal_kind,
+        ordinal_kind,
+        sip_key: key,
         resources: Vec.new(),
         messages: std.SecureMap.with_key<str, EntryLoc>(key),
+        term_inline_keys: ["", "", "", "", "", "", "", ""],
+        term_inline_locs: [EntryLoc { res_idx: 0u64, entry_idx: 0u64 }; 8],
+        term_inline_len: 0u64,
         terms: std.SecureMap.with_key<str, EntryLoc>(key),
         functions: std.SecureMap.with_key<str, FluentFn>(key),
         use_isolating: true,
@@ -148,6 +167,75 @@ priv fn FluentBundle.from_locales(move locales: Vec<Locale>, key: std.crypto.Sip
         max_placeables: MAX_PLACEABLES,
         transform: .None,
         formatter: .None,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn FluentBundle.lookup_term(b: FluentBundle, id: str) -> Option<EntryLoc> {
+    let n: u64 = b.term_inline_len
+    if n <= TERMS_INLINE_MAX {
+        let i: u64 = 0u64
+        while i < n {
+            if b.term_inline_keys[i] == id {
+                return .Some(b.term_inline_locs[i])
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    b.terms.get_cloned_str(id)
+}
+
+@cold
+priv fn FluentBundle.promote_terms(mut b: FluentBundle) {
+    if b.term_inline_len == TERMS_PROMOTED {
+        return
+    }
+    let n: u64 = b.term_inline_len
+    b.terms = std.SecureMap.with_key_and_capacity<str, EntryLoc>(b.sip_key, n + 8u64)
+    let i: u64 = 0u64
+    while i < n && i < TERMS_INLINE_MAX {
+        let k: str = std.mem.replace(mut b.term_inline_keys[i], "")
+        b.terms.insert(move k, b.term_inline_locs[i])
+        i += 1u64
+    }
+    b.term_inline_len = TERMS_PROMOTED
+}
+
+/// Insert a term into the inline table (<= 8 terms, zero alloc) or promoted SecureMap.
+/// Returns `true` when `allow_override == false` and the term ID already existed.
+@inline
+@overflow(wrap)
+priv fn FluentBundle.insert_term(mut b: FluentBundle, id: str, loc: EntryLoc, allow_override: bool) -> bool {
+    let n: u64 = b.term_inline_len
+    if n <= TERMS_INLINE_MAX {
+        let i: u64 = 0u64
+        while i < n {
+            if b.term_inline_keys[i] == id {
+                if allow_override {
+                    b.term_inline_locs[i] = loc
+                    return false
+                }
+                return true
+            }
+            i += 1u64
+        }
+        if n < TERMS_INLINE_MAX {
+            b.term_inline_keys[n] = id.clone()
+            b.term_inline_locs[n] = loc
+            b.term_inline_len = n + 1u64
+            return false
+        }
+        b.promote_terms()
+    }
+    if allow_override {
+        b.terms.insert(id.clone(), loc)
+        false
+    } else {
+        let prev_len: u64 = b.terms.len()
+        let idx: u64 = b.terms.ensure_str(id, loc)
+        idx < prev_len
     }
 }
 
@@ -211,27 +299,29 @@ pub fn FluentBundle.add_function(
 pub fn FluentBundle.add_resource(mut b: FluentBundle, move res: Resource) -> () fails { BundleErrors } {
     let errors: Vec<FluentError> = Vec.new()
     let res_idx: u64 = b.resources.len()
+    let body_len: u64 = res.body.len()
+    if b.messages.is_empty() && body_len > 4u64 {
+        b.messages = std.SecureMap.with_key_and_capacity<str, EntryLoc>(b.sip_key, body_len)
+    }
 
-    for entry_idx in 0u64..res.body.len() {
+    for entry_idx in 0u64..body_len {
         match res.body[entry_idx] {
             .Message(msg) => {
-                if b.messages.contains_str(msg.id.name) {
+                let prev_len: u64 = b.messages.len()
+                let idx: u64 = b.messages.ensure_str(msg.id.name, EntryLoc { res_idx, entry_idx })
+                if idx < prev_len {
                     errors.push(FluentError.Overriding {
                         kind: EntryKind.Message,
                         id: msg.id.name.clone(),
                     })
-                } else {
-                    b.messages.insert(msg.id.name.clone(), EntryLoc { res_idx, entry_idx })
                 }
             }
             .Term(term) => {
-                if b.terms.contains_str(term.id.name) {
+                if b.insert_term(term.id.name, EntryLoc { res_idx, entry_idx }, false) {
                     errors.push(FluentError.Overriding {
                         kind: EntryKind.Term,
                         id: term.id.name.clone(),
                     })
-                } else {
-                    b.terms.insert(term.id.name.clone(), EntryLoc { res_idx, entry_idx })
                 }
             }
             _ => {}
@@ -248,14 +338,18 @@ pub fn FluentBundle.add_resource(mut b: FluentBundle, move res: Resource) -> () 
 /// Add a parsed `Resource` to the bundle, overriding any existing messages/terms with the same ID.
 pub fn FluentBundle.add_resource_overriding(mut b: FluentBundle, move res: Resource) {
     let res_idx: u64 = b.resources.len()
+    let body_len: u64 = res.body.len()
+    if b.messages.is_empty() && body_len > 4u64 {
+        b.messages = std.SecureMap.with_key_and_capacity<str, EntryLoc>(b.sip_key, body_len)
+    }
 
-    for entry_idx in 0u64..res.body.len() {
+    for entry_idx in 0u64..body_len {
         match res.body[entry_idx] {
             .Message(msg) => {
                 b.messages.insert(msg.id.name.clone(), EntryLoc { res_idx, entry_idx })
             }
             .Term(term) => {
-                b.terms.insert(term.id.name.clone(), EntryLoc { res_idx, entry_idx })
+                let _ = b.insert_term(term.id.name, EntryLoc { res_idx, entry_idx }, true)
             }
             _ => {}
         }
@@ -268,6 +362,10 @@ pub fn FluentBundle.add_resource_overriding(mut b: FluentBundle, move res: Resou
 /// Reports any parse errors and duplicate-entry errors via `BundleErrors`.
 pub fn FluentBundle.add_ftl(mut b: FluentBundle, source: str) -> () fails { BundleErrors } {
     let parsed: ParseResult = parse_runtime(source)
+    if parsed.errors.is_empty() {
+        b.add_resource(move parsed.resource)?
+        return
+    }
     let all_errors: Vec<FluentError> = Vec.with_capacity(parsed.errors.len())
     for e in move parsed.errors {
         all_errors.push(FluentError.Parser(move e))
@@ -281,9 +379,7 @@ pub fn FluentBundle.add_ftl(mut b: FluentBundle, source: str) -> () fails { Bund
             }
         }
     }
-    if !all_errors.is_empty() {
-        fail BundleErrors { errors: move all_errors }
-    }
+    fail BundleErrors { errors: move all_errors }
 }
 
 /// Parse FTL source (with Junk recovery) and add overriding existing entries.
@@ -301,7 +397,7 @@ pub fn FluentBundle.has_message(b: FluentBundle, id: str) -> bool {
 
 /// True when the bundle contains a term with identifier `id` (without leading `-`).
 pub fn FluentBundle.has_term(b: FluentBundle, id: str) -> bool {
-    b.terms.contains_str(id)
+    b.lookup_term(id).is_some()
 }
 
 /// Clone a public `Message` by ID, if present.
@@ -335,7 +431,71 @@ pub fn FluentBundle.write_pattern(
     mut errors: Vec<FluentError>,
 ) {
     let scope: Scope = Scope.new()
-    write_pattern_inner(b, args, mut scope, mut errors, mut out, pattern, PatternKey.Root)
+    write_pattern_inner(b, args, mut scope, mut errors, mut out, pattern, KEY_ROOT)
+}
+
+/// Unified owned-string pattern formatter with single-pass fast paths:
+/// 1. Single `TextElement` -> zero `Builder`, zero `Scope`, zero alloc for SSO strings.
+/// 2. Single top-level `Select($var)` -> resolves `$var` and selects the variant ONCE
+///    (zero duplicate lookup/plural dispatch): returns directly on a single-text variant,
+///    or streams the chosen variant straight into `write_pattern_inner`.
+@inline
+priv fn format_pattern_owned(
+    b: FluentBundle,
+    pat: Pattern,
+    args: Option<FluentArgs>,
+    mut errors: Vec<FluentError>,
+    key: u64,
+) -> str {
+    let elems: [PatternElement] = pat.elements.view_of()
+    if elems.len() == 1u64 {
+        match elems[0u64] {
+            .TextElement { value } => {
+                if b.transform is .Some(tr) {
+                    let f = tr.handler
+                    return f(value).clone()
+                }
+                return value.clone()
+            }
+            .Placeable { expression } => {
+                if b.max_placeables >= 1u64 {
+                    if expression is .Select { selector, variants } {
+                        if selector is .VariableReference { id } {
+                            if args is .Some(ext_args) {
+                                if ext_args.get_view(id.name) is .Some(v) {
+                                    let vslice: [Variant] = variants.view_of()
+                                    if select_variant_index(b, v, vslice) is .Some(vi) {
+                                        if vi < vslice.len() {
+                                            let vpat: view Pattern = vslice[vi].value
+                                            let velems: [PatternElement] = vpat.elements.view_of()
+                                            if velems.len() == 1u64 {
+                                                if velems[0u64] is .TextElement { value } {
+                                                    if b.transform is .Some(tr) {
+                                                        let f = tr.handler
+                                                        return f(value).clone()
+                                                    }
+                                                    return value.clone()
+                                                }
+                                            }
+                                            let out: std.text.Builder = std.text.Builder.with_capacity(96u64)
+                                            let scope: Scope = Scope.new()
+                                            scope.placeables = 1u64
+                                            write_pattern_inner(b, args, mut scope, mut errors, mut out, vpat, key)
+                                            return out.finish()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(96u64)
+    let scope: Scope = Scope.new()
+    write_pattern_inner(b, args, mut scope, mut errors, mut out, pat, key)
+    out.finish()
 }
 
 /// Format an arbitrary `Pattern` into an owned `str`.
@@ -345,19 +505,7 @@ pub fn FluentBundle.format_pattern(
     args: Option<FluentArgs>,
     mut errors: Vec<FluentError>,
 ) -> str {
-    // Fast path for single plain TextElement (zero Builder overhead)
-    if pattern.elements.len() == 1u64 {
-        if pattern.elements[0u64] is .TextElement { value } {
-            if b.transform is .Some(tr) {
-                let f = tr.handler
-                return f(value).clone()
-            }
-            return value.clone()
-        }
-    }
-    let out: std.text.Builder = std.text.Builder.with_capacity(64u64)
-    b.write_pattern(mut out, pattern, args, mut errors)
-    out.finish()
+    format_pattern_owned(b, pattern, args, mut errors, KEY_ROOT)
 }
 
 /// Format a message's primary value by `id`. Returns `.None` if the message does not exist
@@ -376,20 +524,8 @@ pub fn FluentBundle.format_message(
             let .Some(pat) = msg.value else {
                 return .None
             }
-            if pat.elements.len() == 1u64 {
-                if pat.elements[0u64] is .TextElement { value } {
-                    if b.transform is .Some(tr) {
-                        let f = tr.handler
-                        return .Some(f(value).clone())
-                    }
-                    return .Some(value.clone())
-                }
-            }
-            let out: std.text.Builder = std.text.Builder.with_capacity(64u64)
-            let scope: Scope = Scope.new()
-            let key: PatternKey = PatternKey.Msg { res_idx: loc.res_idx, entry_idx: loc.entry_idx }
-            write_pattern_inner(b, args, mut scope, mut errors, mut out, pat, key)
-            .Some(out.finish())
+            let key: u64 = pack_pattern_key(KEY_TAG_MSG, loc.res_idx, loc.entry_idx, 0u64)
+            .Some(format_pattern_owned(b, pat, args, mut errors, key))
         }
         _ => .None,
     }
@@ -411,24 +547,8 @@ pub fn FluentBundle.format_attribute(
             for attr_idx in 0u64..msg.attributes.len() {
                 if msg.attributes[attr_idx].id.name == attr {
                     let pat: view Pattern = msg.attributes[attr_idx].value
-                    if pat.elements.len() == 1u64 {
-                        if pat.elements[0u64] is .TextElement { value } {
-                            if b.transform is .Some(tr) {
-                                let f = tr.handler
-                                return .Some(f(value).clone())
-                            }
-                            return .Some(value.clone())
-                        }
-                    }
-                    let out: std.text.Builder = std.text.Builder.with_capacity(64u64)
-                    let scope: Scope = Scope.new()
-                    let key: PatternKey = PatternKey.MsgAttr {
-                        res_idx: loc.res_idx,
-                        entry_idx: loc.entry_idx,
-                        attr_idx,
-                    }
-                    write_pattern_inner(b, args, mut scope, mut errors, mut out, pat, key)
-                    return .Some(out.finish())
+                    let key: u64 = pack_pattern_key(KEY_TAG_MSG_ATTR, loc.res_idx, loc.entry_idx, attr_idx)
+                    return .Some(format_pattern_owned(b, pat, args, mut errors, key))
                 }
             }
             .None
@@ -441,20 +561,37 @@ pub fn FluentBundle.format_attribute(
 // Resolver internals
 // ============================================================================
 
+/// Term lexical-scope frame kinds for the depth-0 zero-alloc inline slot in `Scope`:
+/// - `0`: empty term scope (no args)
+/// - `1`: single inline string arg `(term_k0, term_v0)` (zero heap allocations)
+/// - `2`: backed by top of `local_args_stack`
+priv const TERM_FRAME_EMPTY: u8 = 0u8
+priv const TERM_FRAME_STR1: u8 = 1u8
+priv const TERM_FRAME_STACK: u8 = 2u8
+
 priv struct Scope {
+    pub term_depth: u64,
+    pub term_kind: u8,
+    pub term_k0: str,
+    pub term_v0: str,
     pub local_args_stack: Vec<Option<FluentArgs>>,
     pub placeables: u64,
-    pub traveled_inline: [PatternKey; 8],
+    pub traveled_inline: [u64; 8],
     pub traveled_len: u64,
-    pub traveled_extra: Vec<PatternKey>,
+    pub traveled_extra: Vec<u64>,
     pub dirty: bool,
 }
 
+@inline
 priv fn Scope.new() -> Scope {
     Scope {
+        term_depth: 0u64,
+        term_kind: 0u8,
+        term_k0: "",
+        term_v0: "",
         local_args_stack: Vec.new(),
         placeables: 0u64,
-        traveled_inline: [PatternKey.Root; 8],
+        traveled_inline: [0u64; 8],
         traveled_len: 0u64,
         traveled_extra: Vec.new(),
         dirty: false,
@@ -467,9 +604,11 @@ priv fn Scope.traveled_is_empty(s: Scope) -> bool {
 }
 
 @inline
-priv fn Scope.traveled_contains(s: Scope, key: PatternKey) -> bool {
+@overflow(wrap)
+priv fn Scope.traveled_contains(s: Scope, key: u64) -> bool {
     let i: u64 = 0u64
-    while i < s.traveled_len {
+    let n: u64 = s.traveled_len
+    while i < n && i < 8u64 {
         if s.traveled_inline[i] == key {
             return true
         }
@@ -482,7 +621,8 @@ priv fn Scope.traveled_contains(s: Scope, key: PatternKey) -> bool {
 }
 
 @inline
-priv fn Scope.traveled_push(mut s: Scope, key: PatternKey) {
+@overflow(wrap)
+priv fn Scope.traveled_push(mut s: Scope, key: u64) {
     if s.traveled_len < 8u64 {
         s.traveled_inline[s.traveled_len] = key
         s.traveled_len += 1u64
@@ -492,14 +632,75 @@ priv fn Scope.traveled_push(mut s: Scope, key: PatternKey) {
 }
 
 @inline
+@overflow(wrap)
 priv fn Scope.traveled_pop(mut s: Scope) {
     if !s.traveled_extra.is_empty() {
-        let _ = s.traveled_extra.pop() catch { NotFound {} => PatternKey.Root }
+        let _ = s.traveled_extra.pop() catch { NotFound {} => KEY_ROOT }
     } else if s.traveled_len > 0u64 {
         s.traveled_len -= 1u64
     }
 }
 
+@inline
+@overflow(wrap)
+priv fn Scope.push_term_empty(mut s: Scope) {
+    let d: u64 = s.term_depth
+    s.term_depth = d + 1u64
+    if d == 0u64 {
+        s.term_kind = TERM_FRAME_EMPTY
+    } else {
+        s.local_args_stack.push(.None)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Scope.push_term_str1(mut s: Scope, k: str, v: str) {
+    let d: u64 = s.term_depth
+    s.term_depth = d + 1u64
+    if d == 0u64 {
+        s.term_kind = TERM_FRAME_STR1
+        s.term_k0 = k.clone()
+        s.term_v0 = v.clone()
+    } else {
+        let fa: FluentArgs = FluentArgs.with_capacity(1u64)
+        fa.set_str(k, v)
+        s.local_args_stack.push(.Some(move fa))
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Scope.push_term_args(mut s: Scope, move fa: Option<FluentArgs>) {
+    let d: u64 = s.term_depth
+    s.term_depth = d + 1u64
+    if d == 0u64 {
+        s.term_kind = TERM_FRAME_STACK
+    }
+    s.local_args_stack.push(move fa)
+}
+
+@inline
+@overflow(wrap)
+priv fn Scope.pop_term(mut s: Scope) {
+    if s.term_depth == 0u64 {
+        return
+    }
+    s.term_depth -= 1u64
+    let d: u64 = s.term_depth
+    if d >= 1u64 || s.term_kind == TERM_FRAME_STACK {
+        let _ = s.local_args_stack.pop() catch { NotFound {} => .None }
+    }
+}
+
+@inline
+priv fn has_no_backslash(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    std.bytes.find_byte(b, 0u64, n, '\\') == n
+}
+
+@inline
 priv fn expr_needs_isolation(b: FluentBundle, pat_len: u64, expr: Expression) -> bool {
     if !b.use_isolating || pat_len <= 1u64 {
         return false
@@ -512,6 +713,7 @@ priv fn expr_needs_isolation(b: FluentBundle, pat_len: u64, expr: Expression) ->
     }
 }
 
+@overflow(wrap)
 priv fn write_pattern_inner(
     b: FluentBundle,
     args: Option<FluentArgs>,
@@ -519,14 +721,15 @@ priv fn write_pattern_inner(
     mut errors: Vec<FluentError>,
     mut out: std.text.Builder,
     pat: Pattern,
-    key: PatternKey,
+    key: u64,
 ) {
-    let len: u64 = pat.elements.len()
+    let elems: [PatternElement] = pat.elements.view_of()
+    let len: u64 = elems.len()
     for i in 0u64..len {
         if scope.dirty {
             return
         }
-        match pat.elements[i] {
+        match elems[i] {
             .TextElement { value } => {
                 if b.transform is .Some(tr) {
                     let f = tr.handler
@@ -542,11 +745,34 @@ priv fn write_pattern_inner(
                     errors.push(FluentError.Resolver(ResolverError.TooManyPlaceables))
                     return
                 }
+                // Direct fast path for `{ $var }` outside term scope: skips traveled tracking
+                // and write_expression/write_inline call chain (variables cannot cycle).
+                if scope.term_depth == 0u64 {
+                    if expression is .Inline(.VariableReference { id }) {
+                        let isolate_var: bool = b.use_isolating && len > 1u64
+                        if isolate_var {
+                            let _ = out.push_scalar(BIDI_FSI)
+                        }
+                        if args is .Some(ext_args) {
+                            if ext_args.get_view(id.name) is .Some(val) {
+                                write_fluent_value(b, mut out, val)
+                            } else {
+                                write_ref_error(mut errors, mut out, InlineExpression.VariableReference { id: Identifier { name: id.name.clone() } })
+                            }
+                        } else {
+                            write_ref_error(mut errors, mut out, InlineExpression.VariableReference { id: Identifier { name: id.name.clone() } })
+                        }
+                        if isolate_var {
+                            let _ = out.push_scalar(BIDI_PDI)
+                        }
+                        continue
+                    }
+                }
                 let isolate: bool = expr_needs_isolation(b, len, expression)
                 if isolate {
                     let _ = out.push_scalar(BIDI_FSI)
                 }
-                if scope.traveled_is_empty() && key != PatternKey.Root {
+                if scope.traveled_is_empty() && key != KEY_ROOT {
                     scope.traveled_push(key)
                 }
                 write_expression(b, args, mut scope, mut errors, mut out, expression)
@@ -570,7 +796,7 @@ priv fn track_pattern(
     mut errors: Vec<FluentError>,
     mut out: std.text.Builder,
     pat: Pattern,
-    key: PatternKey,
+    key: u64,
     ref_expr: InlineExpression,
 ) {
     if scope.traveled_contains(key) {
@@ -585,46 +811,83 @@ priv fn track_pattern(
     scope.traveled_pop()
 }
 
-priv fn match_select_variant(
+/// Fast single-pass string selector match returning either matched variant index or default index.
+@inline
+priv fn select_str_variant_index(sv: str, variants: [Variant]) -> Option<u64> {
+    let default_idx: Option<u64> = .None
+    for i in 0u64..variants.len() {
+        if variants[i].default {
+            default_idx = .Some(i)
+        }
+        if variants[i].key is .Identifier { name } {
+            if name == sv {
+                return .Some(i)
+            }
+        }
+    }
+    default_idx
+}
+
+/// Single-pass default variant finder (used when selector resolves to an error/absent variable).
+@inline
+priv fn find_default_variant(variants: [Variant]) -> Option<u64> {
+    for i in 0u64..variants.len() {
+        if variants[i].default {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Single-pass variant selection returning matched variant index or falling back to default variant.
+priv fn select_variant_index(
     b: FluentBundle,
     sel_val: FluentValue,
     variants: [Variant],
 ) -> Option<u64> {
     match sel_val {
-        .Str(sv) => {
-            for i in 0u64..variants.len() {
-                if variants[i].key is .Identifier { name } {
-                    if name == sv {
-                        return .Some(i)
-                    }
-                }
-            }
-            .None
-        }
+        .Str(sv) => select_str_variant_index(sv, variants),
         .Int(n) => {
-            let cat: PluralCategory = b.cardinal_rules.select_i64(n)
+            let cat: PluralCategory = select_cardinal_i64_kind(b.cardinal_kind, n)
+            let cat_str: str = cat.as_str()
+            let default_idx: Option<u64> = .None
             for i in 0u64..variants.len() {
+                if variants[i].default {
+                    default_idx = .Some(i)
+                }
                 match variants[i].key {
                     .Identifier { name } => {
-                        if PluralCategory.from_str(name) == .Some(cat) {
+                        if name == cat_str {
                             return .Some(i)
                         }
                     }
                     .NumberLiteral { value } => {
-                        if variant_key_matches(FluentValue.try_number(value), sel_val, b.primary_loc) {
-                            return .Some(i)
+                        match match_int_literal(value, n) {
+                            .Some(eq) => {
+                                if eq { return .Some(i) }
+                            }
+                            .None => {
+                                if variant_key_matches(FluentValue.try_number(value), sel_val, b.primary_loc) {
+                                    return .Some(i)
+                                }
+                            }
                         }
                     }
                 }
             }
-            .None
+            default_idx
         }
         .Float(x) => {
-            let cat: PluralCategory = b.cardinal_rules.select_f64(x)
+            let cat: PluralCategory = select_cardinal_kind(b.cardinal_kind, PluralOperands.from_f64(x))
+            let cat_str: str = cat.as_str()
+            let default_idx: Option<u64> = .None
             for i in 0u64..variants.len() {
+                if variants[i].default {
+                    default_idx = .Some(i)
+                }
                 match variants[i].key {
                     .Identifier { name } => {
-                        if PluralCategory.from_str(name) == .Some(cat) {
+                        if name == cat_str {
                             return .Some(i)
                         }
                     }
@@ -635,17 +898,22 @@ priv fn match_select_variant(
                     }
                 }
             }
-            .None
+            default_idx
         }
         .Number(num) => {
             let cat: PluralCategory = match num.rule_type {
-                .Cardinal => b.cardinal_rules.select_operands(num.to_plural_operands()),
-                .Ordinal => b.ordinal_rules.select_operands(num.to_plural_operands()),
+                .Cardinal => select_cardinal_kind(b.cardinal_kind, num.to_plural_operands()),
+                .Ordinal => select_ordinal_kind(b.ordinal_kind, num.to_plural_operands()),
             }
+            let cat_str: str = cat.as_str()
+            let default_idx: Option<u64> = .None
             for i in 0u64..variants.len() {
+                if variants[i].default {
+                    default_idx = .Some(i)
+                }
                 match variants[i].key {
                     .Identifier { name } => {
-                        if PluralCategory.from_str(name) == .Some(cat) {
+                        if name == cat_str {
                             return .Some(i)
                         }
                     }
@@ -656,9 +924,9 @@ priv fn match_select_variant(
                     }
                 }
             }
-            .None
+            default_idx
         }
-        _ => .None,
+        _ => find_default_variant(variants),
     }
 }
 
@@ -673,63 +941,57 @@ priv fn write_expression(
     match expr {
         .Inline(inline) => write_inline(b, args, mut scope, mut errors, mut out, inline),
         .Select { selector, variants } => {
-            // Fast path when selector is a plain VariableReference: borrow without cloning FluentValue.
-            let matched_idx: Option<u64> = match selector {
+            let vslice: [Variant] = variants.view_of()
+            let chosen_idx: Option<u64> = match selector {
                 .VariableReference { id } => {
-                    if !scope.local_args_stack.is_empty() {
-                        let top_idx: u64 = scope.local_args_stack.len() - 1u64
-                        match scope.local_args_stack[top_idx] {
-                            .Some(local_a) => match local_a.get_view(id.name) {
-                                .Some(v) => match_select_variant(b, v, variants.view_of()),
-                                .None => .None,
-                            },
-                            .None => .None,
+                    if scope.term_depth > 0u64 {
+                        if scope.term_depth == 1u64 && scope.term_kind != TERM_FRAME_STACK {
+                            if scope.term_kind == TERM_FRAME_STR1 && scope.term_k0 == id.name {
+                                select_str_variant_index(scope.term_v0, vslice)
+                            } else {
+                                find_default_variant(vslice)
+                            }
+                        } else {
+                            let top_idx: u64 = scope.local_args_stack.len() - 1u64
+                            match scope.local_args_stack[top_idx] {
+                                .Some(local_a) => match local_a.get_view(id.name) {
+                                    .Some(v) => select_variant_index(b, v, vslice),
+                                    .None => find_default_variant(vslice),
+                                },
+                                .None => find_default_variant(vslice),
+                            }
                         }
                     } else if args is .Some(ext_args) {
                         match ext_args.get_view(id.name) {
-                            .Some(v) => match_select_variant(b, v, variants.view_of()),
+                            .Some(v) => select_variant_index(b, v, vslice),
                             .None => {
                                 errors.push(FluentError.Resolver(ResolverError.Reference(reference_kind_of(selector))))
-                                .None
+                                find_default_variant(vslice)
                             }
                         }
                     } else {
                         errors.push(FluentError.Resolver(ResolverError.Reference(reference_kind_of(selector))))
-                        .None
+                        find_default_variant(vslice)
                     }
                 }
                 _ => {
                     let sel_val: FluentValue = resolve_inline(b, args, mut scope, mut errors, selector)
-                    match_select_variant(b, sel_val, variants.view_of())
+                    select_variant_index(b, sel_val, vslice)
                 }
             }
-            if matched_idx is .Some(mi) {
+            if chosen_idx is .Some(ci) {
                 write_pattern_inner(
                     b,
                     args,
                     mut scope,
                     mut errors,
                     mut out,
-                    variants[mi].value,
-                    PatternKey.Root,
+                    vslice[ci].value,
+                    KEY_ROOT,
                 )
-                return
+            } else {
+                errors.push(FluentError.Resolver(ResolverError.MissingDefault))
             }
-            for i in 0u64..variants.len() {
-                if variants[i].default {
-                    write_pattern_inner(
-                        b,
-                        args,
-                        mut scope,
-                        mut errors,
-                        mut out,
-                        variants[i].value,
-                        PatternKey.Root,
-                    )
-                    return
-                }
-            }
-            errors.push(FluentError.Resolver(ResolverError.MissingDefault))
         }
     }
 }
@@ -879,11 +1141,12 @@ priv fn write_inline(
                     if attribute is .Some(attr) {
                         for attr_idx in 0u64..msg.attributes.len() {
                             if msg.attributes[attr_idx].id.name == attr.name {
-                                let key: PatternKey = PatternKey.MsgAttr {
-                                    res_idx: loc.res_idx,
-                                    entry_idx: loc.entry_idx,
+                                let key: u64 = pack_pattern_key(
+                                    KEY_TAG_MSG_ATTR,
+                                    loc.res_idx,
+                                    loc.entry_idx,
                                     attr_idx,
-                                }
+                                )
                                 track_pattern(
                                     b,
                                     args,
@@ -899,10 +1162,7 @@ priv fn write_inline(
                         }
                         write_ref_error(mut errors, mut out, expr)
                     } else if msg.value is .Some(val_pat) {
-                        let key: PatternKey = PatternKey.Msg {
-                            res_idx: loc.res_idx,
-                            entry_idx: loc.entry_idx,
-                        }
+                        let key: u64 = pack_pattern_key(KEY_TAG_MSG, loc.res_idx, loc.entry_idx, 0u64)
                         track_pattern(b, args, mut scope, mut errors, mut out, val_pat, key, expr)
                     } else {
                         errors.push(FluentError.Resolver(ResolverError.NoValue { id: id.name.clone() }))
@@ -915,25 +1175,120 @@ priv fn write_inline(
             }
         }
         .TermReference { id, attribute, arguments } => {
-            let resolved_named: Option<FluentArgs> = if arguments is .Some(ca) {
-                let (_, named) = eval_call_args(b, args, mut scope, mut errors, ca)
-                .Some(move named)
-            } else {
-                .None
+            // Ultra-fast paths for leaf terms (no attribute, single plain text OR single
+            // string-select-to-plain-text with 1 unescaped string arg): skips term scope
+            // push/pop, str cloning, and traveled cycle tracking while preserving exact
+            // `max_placeables` accounting.
+            if attribute is .None {
+                if b.lookup_term(id.name) is .Some(loc) {
+                    if b.resources[loc.res_idx].body[loc.entry_idx] is .Term(term) {
+                        let telems: [PatternElement] = term.value.elements.view_of()
+                        if telems.len() == 1u64 {
+                            if arguments is .None {
+                                if telems[0u64] is .TextElement { value } {
+                                    if b.transform is .Some(tr) {
+                                        let f = tr.handler
+                                        out.push_str(f(value))
+                                    } else {
+                                        out.push_str(value)
+                                    }
+                                    return
+                                }
+                            } else if arguments is .Some(ca) {
+                                if ca.positional.is_empty() && ca.named.is_empty() {
+                                    if telems[0u64] is .TextElement { value } {
+                                        if b.transform is .Some(tr) {
+                                            let f = tr.handler
+                                            out.push_str(f(value))
+                                        } else {
+                                            out.push_str(value)
+                                        }
+                                        return
+                                    }
+                                } else if ca.positional.is_empty() && ca.named.len() == 1u64 {
+                                    if ca.named[0u64].value is .StringLiteral { value: arg_val } {
+                                        if has_no_backslash(arg_val) {
+                                            if telems[0u64] is .TextElement { value } {
+                                                if b.transform is .Some(tr) {
+                                                    let f = tr.handler
+                                                    out.push_str(f(value))
+                                                } else {
+                                                    out.push_str(value)
+                                                }
+                                                return
+                                            }
+                                            if scope.placeables < b.max_placeables {
+                                                if telems[0u64] is .Placeable { expression: .Select { selector: .VariableReference { id: sel_id }, variants } } {
+                                                    let vslice: [Variant] = variants.view_of()
+                                                    let chosen: Option<u64> = if sel_id.name == ca.named[0u64].name.name {
+                                                        select_str_variant_index(arg_val, vslice)
+                                                    } else {
+                                                        find_default_variant(vslice)
+                                                    }
+                                                    if chosen is .Some(vi) {
+                                                        if vi < vslice.len() {
+                                                            let velems: [PatternElement] = vslice[vi].value.elements.view_of()
+                                                            if velems.len() == 1u64 {
+                                                                if velems[0u64] is .TextElement { value: vtext } {
+                                                                    scope.placeables += 1u64
+                                                                    if b.transform is .Some(tr) {
+                                                                        let f = tr.handler
+                                                                        out.push_str(f(vtext))
+                                                                    } else {
+                                                                        out.push_str(vtext)
+                                                                    }
+                                                                    return
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            scope.local_args_stack.push(move resolved_named)
 
-            if b.terms.get_cloned_str(id.name) is .Some(loc) {
+            match arguments {
+                .None => scope.push_term_empty(),
+                .Some(ca) => {
+                    if ca.positional.is_empty() && ca.named.is_empty() {
+                        scope.push_term_empty()
+                    } else if ca.positional.is_empty() && ca.named.len() == 1u64 {
+                        if ca.named[0u64].value is .StringLiteral { value } {
+                            if has_no_backslash(value) {
+                                scope.push_term_str1(ca.named[0u64].name.name, value)
+                            } else {
+                                let (_, named) = eval_call_args(b, args, mut scope, mut errors, ca)
+                                scope.push_term_args(.Some(move named))
+                            }
+                        } else {
+                            let (_, named) = eval_call_args(b, args, mut scope, mut errors, ca)
+                            scope.push_term_args(.Some(move named))
+                        }
+                    } else {
+                        let (_, named) = eval_call_args(b, args, mut scope, mut errors, ca)
+                        scope.push_term_args(.Some(move named))
+                    }
+                }
+            }
+
+            if b.lookup_term(id.name) is .Some(loc) {
                 match b.resources[loc.res_idx].body[loc.entry_idx] {
                     .Term(term) => {
                         if attribute is .Some(attr) {
                             for attr_idx in 0u64..term.attributes.len() {
                                 if term.attributes[attr_idx].id.name == attr.name {
-                                    let key: PatternKey = PatternKey.TermAttr {
-                                        res_idx: loc.res_idx,
-                                        entry_idx: loc.entry_idx,
+                                    let key: u64 = pack_pattern_key(
+                                        KEY_TAG_TERM_ATTR,
+                                        loc.res_idx,
+                                        loc.entry_idx,
                                         attr_idx,
-                                    }
+                                    )
                                     track_pattern(
                                         b,
                                         args,
@@ -950,10 +1305,7 @@ priv fn write_inline(
                                 write_ref_error(mut errors, mut out, expr)
                             }
                         } else {
-                            let key: PatternKey = PatternKey.Term {
-                                res_idx: loc.res_idx,
-                                entry_idx: loc.entry_idx,
-                            }
+                            let key: u64 = pack_pattern_key(KEY_TAG_TERM, loc.res_idx, loc.entry_idx, 0u64)
                             track_pattern(b, args, mut scope, mut errors, mut out, term.value, key, expr)
                         }
                     }
@@ -963,7 +1315,7 @@ priv fn write_inline(
                 write_ref_error(mut errors, mut out, expr)
             }
 
-            let _ = scope.local_args_stack.pop() catch { NotFound {} => .None }
+            scope.pop_term()
         }
         .FunctionReference { id, arguments } => {
             let (pos_vals, named_vals) = eval_call_args(b, args, mut scope, mut errors, arguments)
@@ -979,21 +1331,34 @@ priv fn write_inline(
             }
         }
         .VariableReference { id } => {
-            let in_term: bool = !scope.local_args_stack.is_empty()
-            if in_term {
-                let top_idx: u64 = scope.local_args_stack.len() - 1u64
-                if scope.local_args_stack[top_idx] is .Some(local_a) {
-                    if local_a.get_view(id.name) is .Some(val) {
-                        write_fluent_value(b, mut out, val)
+            if scope.term_depth > 0u64 {
+                if scope.term_depth == 1u64 && scope.term_kind != TERM_FRAME_STACK {
+                    if scope.term_kind == TERM_FRAME_STR1 && scope.term_k0 == id.name {
+                        if b.formatter is .Some(_) {
+                            write_fluent_value(b, mut out, FluentValue.Str(scope.term_v0.clone()))
+                        } else {
+                            out.push_str(scope.term_v0)
+                        }
                     } else {
                         out.push_byte('{')
                         write_inline_error(mut out, expr)
                         out.push_byte('}')
                     }
                 } else {
-                    out.push_byte('{')
-                    write_inline_error(mut out, expr)
-                    out.push_byte('}')
+                    let top_idx: u64 = scope.local_args_stack.len() - 1u64
+                    if scope.local_args_stack[top_idx] is .Some(local_a) {
+                        if local_a.get_view(id.name) is .Some(val) {
+                            write_fluent_value(b, mut out, val)
+                        } else {
+                            out.push_byte('{')
+                            write_inline_error(mut out, expr)
+                            out.push_byte('}')
+                        }
+                    } else {
+                        out.push_byte('{')
+                        write_inline_error(mut out, expr)
+                        out.push_byte('}')
+                    }
                 }
             } else if args is .Some(ext_args) {
                 if ext_args.get_view(id.name) is .Some(val) {
@@ -1022,8 +1387,13 @@ priv fn resolve_inline(
         .StringLiteral { value } => FluentValue.Str(unescape_unicode(value)),
         .NumberLiteral { value } => FluentValue.try_number(value),
         .VariableReference { id } => {
-            let in_term: bool = !scope.local_args_stack.is_empty()
-            if in_term {
+            if scope.term_depth > 0u64 {
+                if scope.term_depth == 1u64 && scope.term_kind != TERM_FRAME_STACK {
+                    if scope.term_kind == TERM_FRAME_STR1 && scope.term_k0 == id.name {
+                        return FluentValue.Str(scope.term_v0.clone())
+                    }
+                    return FluentValue.Error
+                }
                 let top_idx: u64 = scope.local_args_stack.len() - 1u64
                 if scope.local_args_stack[top_idx] is .Some(local_a) {
                     if local_a.get_cloned(id.name) is .Some(val) {

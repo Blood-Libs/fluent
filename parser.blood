@@ -76,7 +76,8 @@ pub fn parse_with_errors(source: str) -> ParseResult {
     let n: u64 = bytes.len()
     let c: Cursor = Cursor { ptr: 0u64, depth: 0u64 }
     let errors: Vec<ParseError> = Vec.new()
-    let body: Vec<Entry> = Vec.with_capacity(8u64)
+    let init_cap: u64 = std.num.max(8u64, n >> 7u64)
+    let body: Vec<Entry> = Vec.with_capacity(init_cap)
 
     let _ = skip_blank_block(bytes, mut c)
     let last_comment: Option<Comment> = .None
@@ -181,7 +182,8 @@ pub fn parse_runtime(source: str) -> ParseResult {
     let n: u64 = bytes.len()
     let c: Cursor = Cursor { ptr: 0u64, depth: 0u64 }
     let errors: Vec<ParseError> = Vec.new()
-    let body: Vec<Entry> = Vec.with_capacity(8u64)
+    let init_cap: u64 = std.num.max(8u64, n >> 7u64)
+    let body: Vec<Entry> = Vec.with_capacity(init_cap)
 
     let _ = skip_blank_block(bytes, mut c)
 
@@ -232,9 +234,30 @@ priv fn err_span(move kind: ParseErrorKind, start: u64, end: u64) -> ParseError 
     ParseError { pos: Span.new(start, end), slice: .None, kind: move kind }
 }
 
+/// 256-byte LUT: 1 for ASCII alpha (`a-zA-Z`), 0 otherwise.
+priv fn make_alpha_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for b in 65u64..91u64 { t[b] = 1u8 }
+    for b in 97u64..123u64 { t[b] = 1u8 }
+    t
+}
+priv const ASCII_ALPHA_LUT: [u8; 256] = make_alpha_lut()
+
+/// 256-byte LUT: 1 for FTL identifier continuation bytes (`a-zA-Z0-9_-`), 0 otherwise.
+priv fn make_ident_cont_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for b in 48u64..58u64 { t[b] = 1u8 }
+    for b in 65u64..91u64 { t[b] = 1u8 }
+    for b in 97u64..123u64 { t[b] = 1u8 }
+    t[45u64] = 1u8 // '-'
+    t[95u64] = 1u8 // '_'
+    t
+}
+priv const IDENT_CONT_LUT: [u8; 256] = make_ident_cont_lut()
+
 @inline
 priv fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    ASCII_ALPHA_LUT[b.to_u64()] != 0u8
 }
 
 @inline
@@ -244,7 +267,7 @@ priv fn is_ascii_digit(b: u8) -> bool {
 
 @inline
 priv fn is_ascii_ident_cont(b: u8) -> bool {
-    is_ascii_alpha(b) || is_ascii_digit(b) || b == '-' || b == '_'
+    IDENT_CONT_LUT[b.to_u64()] != 0u8
 }
 
 @inline
@@ -341,27 +364,34 @@ priv fn skip_eol(bytes: [u8], mut c: Cursor) -> bool {
 }
 
 @inline
+@overflow(wrap)
 priv fn skip_blank_inline(bytes: [u8], mut c: Cursor) -> u64 {
     let start: u64 = c.ptr
+    let p: u64 = start
     let n: u64 = bytes.len()
-    while c.ptr < n && bytes[c.ptr] == ' ' {
-        c.ptr += 1u64
+    while p < n && bytes[p] == ' ' {
+        p += 1u64
     }
-    c.ptr - start
+    c.ptr = p
+    p - start
 }
 
+@inline
+@overflow(wrap)
 priv fn skip_blank(bytes: [u8], mut c: Cursor) {
+    let p: u64 = c.ptr
     let n: u64 = bytes.len()
-    while c.ptr < n {
-        let b: u8 = bytes[c.ptr]
+    while p < n {
+        let b: u8 = bytes[p]
         if b == ' ' || b == '\n' {
-            c.ptr += 1u64
-        } else if b == '\r' && c.ptr + 1u64 < n && bytes[c.ptr + 1u64] == '\n' {
-            c.ptr += 2u64
+            p += 1u64
+        } else if b == '\r' && p + 1u64 < n && bytes[p + 1u64] == '\n' {
+            p += 2u64
         } else {
             break
         }
     }
+    c.ptr = p
 }
 
 priv fn skip_blank_block(bytes: [u8], mut c: Cursor) -> u64 {
@@ -616,11 +646,13 @@ priv fn parse_identifier(source: str, bytes: [u8], mut c: Cursor) -> Identifier 
     parse_identifier_unchecked(source, bytes, mut c)
 }
 
+@inline
+@overflow(wrap)
 priv fn parse_identifier_unchecked(source: str, bytes: [u8], mut c: Cursor) -> Identifier {
     let start: u64 = c.ptr - 1u64
     let n: u64 = bytes.len()
     let p: u64 = c.ptr
-    while p < n && is_ascii_ident_cont(bytes[p]) {
+    while p < n && IDENT_CONT_LUT[bytes[p].to_u64()] != 0u8 {
         p += 1u64
     }
     c.ptr = p
@@ -635,14 +667,17 @@ priv fn parse_attribute_accessor(source: str, bytes: [u8], mut c: Cursor) -> Opt
     }
 }
 
+@overflow(wrap)
 priv fn skip_digits(bytes: [u8], mut c: Cursor) -> () fails { ParseError } {
     let start: u64 = c.ptr
+    let p: u64 = start
     let n: u64 = bytes.len()
-    while c.ptr < n && is_ascii_digit(bytes[c.ptr]) {
-        c.ptr += 1u64
+    while p < n && bytes[p] >= '0' && bytes[p] <= '9' {
+        p += 1u64
     }
-    if c.ptr == start {
-        fail err_at(ParseErrorKind.ExpectedCharRange { range: "0-9" }, c.ptr)
+    c.ptr = p
+    if p == start {
+        fail err_at(ParseErrorKind.ExpectedCharRange { range: "0-9" }, p)
     }
 }
 
@@ -689,7 +724,7 @@ priv fn parse_variant_key(source: str, bytes: [u8], mut c: Cursor) -> VariantKey
 }
 
 priv fn parse_variants(source: str, bytes: [u8], mut c: Cursor) -> Vec<Variant> fails { ParseError } {
-    let variants: Vec<Variant> = Vec.with_capacity(2u64)
+    let variants: Vec<Variant> = Vec.with_capacity(3u64)
     let has_default: bool = false
 
     while c.ptr < bytes.len() {
@@ -718,6 +753,7 @@ priv fn parse_variants(source: str, bytes: [u8], mut c: Cursor) -> Vec<Variant> 
     variants
 }
 
+@overflow(wrap)
 priv fn parse_placeable(source: str, bytes: [u8], mut c: Cursor) -> Expression fails { ParseError } {
     if c.depth >= MAX_PARSE_DEPTH {
         fail err_at(ParseErrorKind.MaxNestingDepthExceeded, c.ptr)
@@ -736,6 +772,7 @@ priv fn parse_placeable(source: str, bytes: [u8], mut c: Cursor) -> Expression f
     exp
 }
 
+@overflow(wrap)
 priv fn parse_expression(source: str, bytes: [u8], mut c: Cursor) -> Expression fails { ParseError } {
     let exp: InlineExpression = parse_inline_expression(source, bytes, mut c, false)?
     skip_blank(bytes, mut c)
@@ -906,7 +943,6 @@ priv fn parse_call_arguments(source: str, bytes: [u8], mut c: Cursor) -> Option<
 
     let positional: Vec<InlineExpression> = Vec.new()
     let named: Vec<NamedArgument> = Vec.new()
-    let arg_names: Vec<str> = Vec.new()
 
     skip_blank(bytes, mut c)
 
@@ -921,7 +957,14 @@ priv fn parse_call_arguments(source: str, bytes: [u8], mut c: Cursor) -> Option<
             .MessageReference { id, attribute: .None } => {
                 skip_blank(bytes, mut c)
                 if take_byte_if(bytes, mut c, ':') {
-                    if arg_names.contains(id.name) {
+                    let dup: bool = for j in 0u64..named.len() {
+                        if named[j].name.name == id.name {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if dup {
                         fail err_at(
                             ParseErrorKind.DuplicatedNamedArgument { name: id.name.clone() },
                             c.ptr,
@@ -929,17 +972,16 @@ priv fn parse_call_arguments(source: str, bytes: [u8], mut c: Cursor) -> Option<
                     }
                     skip_blank(bytes, mut c)
                     let val: InlineExpression = parse_inline_expression(source, bytes, mut c, true)?
-                    arg_names.push(id.name.clone())
                     named.push(NamedArgument { name: move id, value: move val })
                 } else {
-                    if !arg_names.is_empty() {
+                    if !named.is_empty() {
                         fail err_at(ParseErrorKind.PositionalArgumentFollowsNamed, c.ptr)
                     }
                     positional.push(InlineExpression.MessageReference { id: move id, attribute: .None })
                 }
             }
             other => {
-                if !arg_names.is_empty() {
+                if !named.is_empty() {
                     fail err_at(ParseErrorKind.PositionalArgumentFollowsNamed, c.ptr)
                 }
                 positional.push(move other)
@@ -1062,8 +1104,183 @@ priv fn trimmed_end_index(bytes: [u8], from: u64, to: u64) -> u64 {
     end
 }
 
+/// Peek past any blank lines starting at `start` to determine whether a multiline pattern
+/// continuation follows. Returns `(has_continuation, next_cursor)`:
+/// - `(true, 0)` when a continuation line follows (indented pattern content, or column-0 `{`).
+/// - `(false, next_ptr)` with `next_ptr` positioned at the start of the next non-blank line or EOF.
+@inline
+priv fn peek_pattern_continuation(bytes: [u8], start: u64) -> (bool, u64) {
+    let n: u64 = bytes.len()
+    let p: u64 = start
+    while p < n {
+        let line_start: u64 = p
+        while p < n && bytes[p] == ' ' {
+            p += 1u64
+        }
+        if p >= n {
+            return (false, n)
+        }
+        let ch: u8 = bytes[p]
+        if ch == '\n' {
+            p += 1u64
+            continue
+        }
+        if ch == '\r' && p + 1u64 < n && bytes[p + 1u64] == '\n' {
+            p += 2u64
+            continue
+        }
+        let ind: u64 = p - line_start
+        if (ind > 0u64 && is_pattern_cont(ch)) || (ind == 0u64 && ch == '{') {
+            return (true, 0u64)
+        }
+        return (false, line_start)
+    }
+    (false, n)
+}
+
+/// Fast single-pass parser for single-line patterns (zero `Vec<PatternChunk>`, zero `std.text.Builder`).
+/// Falls back seamlessly to `parse_pattern_multiline` if a continuation line follows the first line.
+@overflow(wrap)
 priv fn parse_pattern(source: str, bytes: [u8], mut c: Cursor) -> Option<Pattern> fails { ParseError } {
-    let chunks: Vec<PatternChunk> = Vec.with_capacity(4u64)
+    let saved_start: u64 = c.ptr
+    let n: u64 = bytes.len()
+    let _ = skip_blank_inline(bytes, mut c)
+    let p0: u64 = c.ptr
+    if p0 >= n {
+        return .None
+    }
+
+    // Multiline-starting pattern (`=\n    ...` or attributes-only `=\n    .attr = ...`): go straight to general path.
+    if is_eol(bytes, p0) {
+        c.ptr = saved_start
+        return parse_pattern_multiline(source, bytes, mut c)?
+    }
+
+    // Ultra-fast path: single plain text line with no `{` or `}` (e.g. `-brand = Aurora`, `[pro] PRO`).
+    if bytes[p0] != '{' {
+        let pos: u64 = std.bytes.find_byte3(bytes, p0, n, '\n', '{', '}')
+        if pos >= n || bytes[pos] == '\n' {
+            let line_end: u64 = if pos < n && pos > p0 && bytes[pos - 1u64] == '\r' {
+                pos - 1u64
+            } else {
+                pos
+            }
+            let after_nl: u64 = if pos < n { pos + 1u64 } else { n }
+            let (has_cont, next_ptr) = peek_pattern_continuation(bytes, after_nl)
+            if !has_cont {
+                let eff_end: u64 = trimmed_end_index(bytes, p0, line_end)
+                c.ptr = next_ptr
+                if eff_end <= p0 {
+                    return .None
+                }
+                let elems: Vec<PatternElement> = Vec.with_capacity(1u64)
+                elems.push(PatternElement.TextElement { value: source[p0..eff_end].clone() })
+                return .Some(Pattern { elements: move elems })
+            }
+            c.ptr = saved_start
+            return parse_pattern_multiline(source, bytes, mut c)?
+        }
+        if bytes[pos] == '}' {
+            c.ptr = pos
+            fail err_at(ParseErrorKind.UnbalancedClosingBrace, c.ptr)
+        }
+        let elements: Vec<PatternElement> = Vec.with_capacity(6u64)
+        if pos > p0 {
+            elements.push(PatternElement.TextElement { value: source[p0..pos].clone() })
+        }
+        c.ptr = pos
+        return parse_pattern_single_line_tail(source, bytes, mut c, saved_start, move elements)?
+    }
+
+    // Pattern starts with `{`: parse first placeable before sizing `Vec` so single-placeable
+    // select/ref patterns (e.g. `inbox-status = { $count -> ... }`) allocate exact cap=1.
+    c.ptr = p0 + 1u64
+    let first_exp: Expression = parse_placeable(source, bytes, mut c)?
+    let after_p: u64 = c.ptr
+    let scan: u64 = after_p
+    while scan < n && bytes[scan] == ' ' {
+        scan += 1u64
+    }
+    if scan >= n || bytes[scan] == '\n' || (bytes[scan] == '\r' && scan + 1u64 < n && bytes[scan + 1u64] == '\n') {
+        let after_nl: u64 = if scan >= n {
+            n
+        } else if bytes[scan] == '\n' {
+            scan + 1u64
+        } else {
+            scan + 2u64
+        }
+        let (has_cont, next_ptr) = peek_pattern_continuation(bytes, after_nl)
+        if !has_cont {
+            c.ptr = next_ptr
+            let elems: Vec<PatternElement> = Vec.with_capacity(1u64)
+            elems.push(PatternElement.Placeable { expression: move first_exp })
+            return .Some(Pattern { elements: move elems })
+        }
+        c.ptr = saved_start
+        return parse_pattern_multiline(source, bytes, mut c)?
+    }
+
+    let elements: Vec<PatternElement> = Vec.with_capacity(6u64)
+    elements.push(PatternElement.Placeable { expression: move first_exp })
+    parse_pattern_single_line_tail(source, bytes, mut c, saved_start, move elements)?
+}
+
+@overflow(wrap)
+priv fn parse_pattern_single_line_tail(
+    source: str,
+    bytes: [u8],
+    mut c: Cursor,
+    saved_start: u64,
+    move elements: Vec<PatternElement>,
+) -> Option<Pattern> fails { ParseError } {
+    let n: u64 = bytes.len()
+    while c.ptr < n {
+        if take_byte_if(bytes, mut c, '{') {
+            let exp: Expression = parse_placeable(source, bytes, mut c)?
+            elements.push(PatternElement.Placeable { expression: move exp })
+        } else {
+            let seg_start: u64 = c.ptr
+            let pos: u64 = std.bytes.find_byte3(bytes, seg_start, n, '\n', '{', '}')
+            if pos < n && bytes[pos] == '}' {
+                c.ptr = pos
+                fail err_at(ParseErrorKind.UnbalancedClosingBrace, c.ptr)
+            }
+            if pos < n && bytes[pos] == '{' {
+                if pos > seg_start {
+                    elements.push(PatternElement.TextElement { value: source[seg_start..pos].clone() })
+                }
+                c.ptr = pos
+                continue
+            }
+            let line_end: u64 = if pos < n && pos > seg_start && bytes[pos - 1u64] == '\r' {
+                pos - 1u64
+            } else {
+                pos
+            }
+            let after_nl: u64 = if pos < n { pos + 1u64 } else { n }
+            let (has_cont, next_ptr) = peek_pattern_continuation(bytes, after_nl)
+            if has_cont {
+                c.ptr = saved_start
+                return parse_pattern_multiline(source, bytes, mut c)?
+            }
+            let eff_end: u64 = trimmed_end_index(bytes, seg_start, line_end)
+            if eff_end > seg_start {
+                elements.push(PatternElement.TextElement { value: source[seg_start..eff_end].clone() })
+            }
+            c.ptr = next_ptr
+            break
+        }
+    }
+    if elements.is_empty() {
+        .None
+    } else {
+        .Some(Pattern { elements: move elements })
+    }
+}
+
+@overflow(wrap)
+priv fn parse_pattern_multiline(source: str, bytes: [u8], mut c: Cursor) -> Option<Pattern> fails { ParseError } {
+    let chunks: Vec<PatternChunk> = Vec.with_capacity(8u64)
     let last_non_blank: Option<u64> = .None
     let common_indent: Option<u64> = .None
     let n: u64 = bytes.len()
@@ -1146,12 +1363,16 @@ priv fn parse_pattern(source: str, bytes: [u8], mut c: Cursor) -> Option<Pattern
         return .None
     }
 
-    // Materialize PatternElements: dedent line-start chunks, merge adjacent Text chunks,
+    // Materialize PatternElements: dedent line-start chunks, merge adjacent Text chunks lazily
+    // (avoiding `std.text.Builder` allocation whenever a single text chunk sits between placeables),
     // and trim trailing FTL whitespace from the final non-blank element.
     let keep: u64 = last_idx + 1u64
     let elements: Vec<PatternElement> = Vec.with_capacity(keep)
     let pending: std.text.Builder = std.text.Builder.new()
-    let has_pending: bool = false
+    let has_builder: bool = false
+    let has_slice: bool = false
+    let slice_s: u64 = 0u64
+    let slice_e: u64 = 0u64
 
     let i: u64 = 0u64
     for chunk in move chunks {
@@ -1161,13 +1382,18 @@ priv fn parse_pattern(source: str, bytes: [u8], mut c: Cursor) -> Option<Pattern
         let is_last: bool = i == last_idx
         match move chunk {
             .Placeable(expression) => {
-                if has_pending {
+                if has_builder {
                     let text: str = pending.finish()
                     if !text.is_empty() {
                         elements.push(PatternElement.TextElement { value: move text })
                     }
                     pending = std.text.Builder.new()
-                    has_pending = false
+                    has_builder = false
+                } else if has_slice {
+                    if slice_e > slice_s {
+                        elements.push(PatternElement.TextElement { value: source[slice_s..slice_e].clone() })
+                    }
+                    has_slice = false
                 }
                 elements.push(PatternElement.Placeable { expression: move expression })
             }
@@ -1180,20 +1406,32 @@ priv fn parse_pattern(source: str, bytes: [u8], mut c: Cursor) -> Option<Pattern
                 } else {
                     start
                 }
-                // Fast path: single standalone text chunk with no pending buffer and no CRLF fixup.
-                if !has_pending && !append_lf && (is_last || i + 1u64 == keep) {
-                    let eff_end: u64 = if is_last { trimmed_end_index(bytes, eff_start, end) } else { end }
-                    if eff_end > eff_start {
-                        elements.push(PatternElement.TextElement { value: source[eff_start..eff_end].clone() })
+                if !has_builder && !has_slice && !append_lf {
+                    if is_last {
+                        let eff_end: u64 = trimmed_end_index(bytes, eff_start, end)
+                        if eff_end > eff_start {
+                            elements.push(PatternElement.TextElement { value: source[eff_start..eff_end].clone() })
+                        }
+                    } else {
+                        has_slice = true
+                        slice_s = eff_start
+                        slice_e = end
                     }
                 } else {
+                    if !has_builder && has_slice {
+                        if slice_e > slice_s {
+                            pending.push_str_range(source, slice_s, slice_e - slice_s)
+                        }
+                        has_slice = false
+                        has_builder = true
+                    }
                     if end > eff_start {
                         pending.push_str_range(source, eff_start, end - eff_start)
                     }
                     if append_lf {
                         pending.push_byte('\n')
                     }
-                    has_pending = true
+                    has_builder = true
                     if is_last {
                         trim_end_fluent_ws(mut pending)
                         let text: str = pending.finish()
@@ -1201,7 +1439,7 @@ priv fn parse_pattern(source: str, bytes: [u8], mut c: Cursor) -> Option<Pattern
                             elements.push(PatternElement.TextElement { value: move text })
                         }
                         pending = std.text.Builder.new()
-                        has_pending = false
+                        has_builder = false
                     }
                 }
             }
@@ -1209,10 +1447,15 @@ priv fn parse_pattern(source: str, bytes: [u8], mut c: Cursor) -> Option<Pattern
         i += 1u64
     }
 
-    if has_pending {
+    if has_builder {
         let text: str = pending.finish()
         if !text.is_empty() {
             elements.push(PatternElement.TextElement { value: move text })
+        }
+    } else if has_slice {
+        let eff_end: u64 = trimmed_end_index(bytes, slice_s, slice_e)
+        if eff_end > slice_s {
+            elements.push(PatternElement.TextElement { value: source[slice_s..eff_end].clone() })
         }
     }
 

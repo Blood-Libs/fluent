@@ -74,24 +74,49 @@ pub fn Locale.default() -> Locale {
 }
 
 /// Parse and normalize a BCP-47 locale tag (`"en-US"`, `"pt_br"`, `"zh-Hans-CN"`, etc.).
+/// Fast-paths canonical 2-char (`"en"`) and 5-char (`"en-US"`, `"pt-BR"`) tags with zero heap allocations.
 pub fn Locale.parse(tag: str) -> Locale {
     let bytes: [u8] = tag
     let n: u64 = bytes.len()
     if n == 0u64 {
         return Locale.default()
     }
+    // Zero-alloc fast path for canonical 2-letter lowercase language tag (e.g. "en", "ru", "ja").
+    if n == 2u64 {
+        let b0: u8 = bytes[0u64]
+        let b1: u8 = bytes[1u64]
+        if b0 >= 'a' && b0 <= 'z' && b1 >= 'a' && b1 <= 'z' {
+            return Locale { language: tag.clone(), territory: "" }
+        }
+    }
+    // Zero-alloc fast path for canonical "ll-TT" tag (e.g. "en-US", "pt-BR").
+    if n == 5u64 && bytes[2u64] == '-' {
+        let b0: u8 = bytes[0u64]
+        let b1: u8 = bytes[1u64]
+        let b3: u8 = bytes[3u64]
+        let b4: u8 = bytes[4u64]
+        if b0 >= 'a' && b0 <= 'z' && b1 >= 'a' && b1 <= 'z'
+            && b3 >= 'A' && b3 <= 'Z' && b4 >= 'A' && b4 <= 'Z'
+        {
+            return Locale { language: tag[0u64..2u64].clone(), territory: tag[3u64..5u64].clone() }
+        }
+    }
 
     let parts: Vec<str> = Vec.with_capacity(3u64)
     let start: u64 = 0u64
     let i: u64 = 0u64
-    while i <= n {
-        if i == n || bytes[i] == '-' || bytes[i] == '_' {
+    while i < n {
+        let ch: u8 = bytes[i]
+        if ch == '-' || ch == '_' {
             if i > start {
                 parts.push(tag[start..i].clone())
             }
             start = i + 1u64
         }
         i += 1u64
+    }
+    if n > start {
+        parts.push(tag[start..n].clone())
     }
 
     if parts.is_empty() {
@@ -418,391 +443,115 @@ priv fn is_million_multiple(ops: PluralOperands) -> bool {
     ops.c == 0u64 && ops.i != 0u64 && (ops.i % 1_000_000u64) == 0u64 && ops.v == 0u64
 }
 
-priv fn select_cardinal(loc: Locale, ops: PluralOperands) -> PluralCategory {
-    let lang: view str = loc.language
-    let i: u64 = ops.i
-    let v: u64 = ops.v
-    let f: u64 = ops.f
-    let t: u64 = ops.t
-    let exact_int: bool = t == 0u64
+/// Pre-classified CLDR cardinal plural rule family for O(1) zero-string-compare dispatch.
+@derive(Copy, Eq)
+priv enum CardinalRuleKind {
+    GermanicOne,
+    NoPlural,
+    PtPt,
+    PtBr,
+    Fr,
+    Es,
+    It,
+    RuUk,
+    Pl,
+    CsSk,
+    HrSrBs,
+    Sl,
+    Ar,
+    He,
+    Ro,
+    Lt,
+    Lv,
+    Cy,
+    HiBn,
+    TrHu,
+}
 
-    // No plural inflection (East & Southeast Asian, etc.)
+/// Pre-classified CLDR ordinal plural rule family for O(1) zero-string-compare dispatch.
+@derive(Copy, Eq)
+priv enum OrdinalRuleKind {
+    En,
+    FrRo,
+    Sv,
+    It,
+    Hu,
+    Uk,
+    Ca,
+    Cy,
+    Hi,
+    Bn,
+    Ka,
+    OtherOnly,
+}
+
+/// Classify a normalized `Locale` into its cardinal plural rule family (computed once per bundle).
+priv fn classify_cardinal(loc: Locale) -> CardinalRuleKind {
+    let lang: view str = loc.language
+    // Fast-path most common Germanic/default locales first.
+    if lang == "en" || lang == "de" || lang == "nl" || lang == "sv"
+        || lang == "da" || lang == "nb" || lang == "no" || lang == "nn"
+        || lang == "fi" || lang == "et" || lang == "ca" || lang == "gl"
+    {
+        return CardinalRuleKind.GermanicOne
+    }
     if lang == "ja" || lang == "zh" || lang == "ko" || lang == "vi"
         || lang == "th" || lang == "id" || lang == "ms" || lang == "lo"
         || lang == "km" || lang == "my" || lang == "yo" || lang == "bo"
     {
-        return PluralCategory.Other
+        return CardinalRuleKind.NoPlural
     }
-
-    // Portuguese (pt-PT vs pt / pt-BR)
     if lang == "pt" {
-        if loc.territory == "PT" {
-            if i == 1u64 && v == 0u64 {
-                return PluralCategory.One
-            }
-            if is_million_multiple(ops) {
-                return PluralCategory.Many
-            }
-            return PluralCategory.Other
-        }
-        if i == 0u64 || i == 1u64 {
-            return PluralCategory.One
-        }
-        if is_million_multiple(ops) {
-            return PluralCategory.Many
-        }
-        return PluralCategory.Other
+        if loc.territory == "PT" { return CardinalRuleKind.PtPt }
+        return CardinalRuleKind.PtBr
     }
-
-    // French
-    if lang == "fr" {
-        if i == 0u64 || i == 1u64 {
-            return PluralCategory.One
-        }
-        if is_million_multiple(ops) {
-            return PluralCategory.Many
-        }
-        return PluralCategory.Other
-    }
-
-    // Spanish
-    if lang == "es" {
-        if i == 1u64 && exact_int {
-            return PluralCategory.One
-        }
-        if is_million_multiple(ops) {
-            return PluralCategory.Many
-        }
-        return PluralCategory.Other
-    }
-
-    // Italian
-    if lang == "it" {
-        if i == 1u64 && v == 0u64 {
-            return PluralCategory.One
-        }
-        if is_million_multiple(ops) {
-            return PluralCategory.Many
-        }
-        return PluralCategory.Other
-    }
-
-    // East Slavic: Russian, Ukrainian
-    if lang == "ru" || lang == "uk" {
-        if v == 0u64 {
-            let m10: u64 = i % 10u64
-            let m100: u64 = i % 100u64
-            if m10 == 1u64 && m100 != 11u64 {
-                return PluralCategory.One
-            }
-            if m10 >= 2u64 && m10 <= 4u64 && !(m100 >= 12u64 && m100 <= 14u64) {
-                return PluralCategory.Few
-            }
-            if m10 == 0u64 || (m10 >= 5u64 && m10 <= 9u64) || (m100 >= 11u64 && m100 <= 14u64) {
-                return PluralCategory.Many
-            }
-        }
-        return PluralCategory.Other
-    }
-
-    // Polish
-    if lang == "pl" {
-        if v == 0u64 {
-            let m10: u64 = i % 10u64
-            let m100: u64 = i % 100u64
-            if i == 1u64 {
-                return PluralCategory.One
-            }
-            if m10 >= 2u64 && m10 <= 4u64 && !(m100 >= 12u64 && m100 <= 14u64) {
-                return PluralCategory.Few
-            }
-            if (i != 1u64 && m10 <= 1u64)
-                || (m10 >= 5u64 && m10 <= 9u64)
-                || (m100 >= 12u64 && m100 <= 14u64)
-            {
-                return PluralCategory.Many
-            }
-        }
-        return PluralCategory.Other
-    }
-
-    // Czech, Slovak
-    if lang == "cs" || lang == "sk" {
-        if i == 1u64 && v == 0u64 {
-            return PluralCategory.One
-        }
-        if i >= 2u64 && i <= 4u64 && v == 0u64 {
-            return PluralCategory.Few
-        }
-        if v != 0u64 {
-            return PluralCategory.Many
-        }
-        return PluralCategory.Other
-    }
-
-    // Croatian, Serbian, Bosnian
-    if lang == "hr" || lang == "sr" || lang == "bs" {
-        let im10: u64 = i % 10u64
-        let im100: u64 = i % 100u64
-        let fm10: u64 = f % 10u64
-        let fm100: u64 = f % 100u64
-        if (v == 0u64 && im10 == 1u64 && im100 != 11u64)
-            || (fm10 == 1u64 && fm100 != 11u64)
-        {
-            return PluralCategory.One
-        }
-        if (v == 0u64 && im10 >= 2u64 && im10 <= 4u64 && !(im100 >= 12u64 && im100 <= 14u64))
-            || (fm10 >= 2u64 && fm10 <= 4u64 && !(fm100 >= 12u64 && fm100 <= 14u64))
-        {
-            return PluralCategory.Few
-        }
-        return PluralCategory.Other
-    }
-
-    // Slovenian
-    if lang == "sl" {
-        let m100: u64 = i % 100u64
-        if v == 0u64 && m100 == 1u64 {
-            return PluralCategory.One
-        }
-        if v == 0u64 && m100 == 2u64 {
-            return PluralCategory.Two
-        }
-        if (v == 0u64 && (m100 == 3u64 || m100 == 4u64)) || v != 0u64 {
-            return PluralCategory.Few
-        }
-        return PluralCategory.Other
-    }
-
-    // Arabic (all 6 CLDR categories)
-    if lang == "ar" {
-        if i == 0u64 && exact_int {
-            return PluralCategory.Zero
-        }
-        if i == 1u64 && exact_int {
-            return PluralCategory.One
-        }
-        if i == 2u64 && exact_int {
-            return PluralCategory.Two
-        }
-        if exact_int {
-            let m100: u64 = i % 100u64
-            if m100 >= 3u64 && m100 <= 10u64 {
-                return PluralCategory.Few
-            }
-            if m100 >= 11u64 && m100 <= 99u64 {
-                return PluralCategory.Many
-            }
-        }
-        return PluralCategory.Other
-    }
-
-    // Hebrew
-    if lang == "he" || lang == "iw" {
-        if (i == 1u64 && v == 0u64) || (i == 0u64 && v != 0u64) {
-            return PluralCategory.One
-        }
-        if i == 2u64 && v == 0u64 {
-            return PluralCategory.Two
-        }
-        return PluralCategory.Other
-    }
-
-    // Romanian
-    if lang == "ro" {
-        if i == 1u64 && v == 0u64 {
-            return PluralCategory.One
-        }
-        if v != 0u64 || (exact_int && i == 0u64)
-            || (exact_int && i != 1u64 && (i % 100u64) >= 1u64 && (i % 100u64) <= 19u64)
-        {
-            return PluralCategory.Few
-        }
-        return PluralCategory.Other
-    }
-
-    // Lithuanian
-    if lang == "lt" {
-        let m10: u64 = i % 10u64
-        let m100: u64 = i % 100u64
-        if exact_int && m10 == 1u64 && !(m100 >= 11u64 && m100 <= 19u64) {
-            return PluralCategory.One
-        }
-        if exact_int && m10 >= 2u64 && m10 <= 9u64 && !(m100 >= 11u64 && m100 <= 19u64) {
-            return PluralCategory.Few
-        }
-        if f != 0u64 {
-            return PluralCategory.Many
-        }
-        return PluralCategory.Other
-    }
-
-    // Latvian
-    if lang == "lv" {
-        let im10: u64 = i % 10u64
-        let im100: u64 = i % 100u64
-        let fm10: u64 = f % 10u64
-        let fm100: u64 = f % 100u64
-        if (exact_int && im10 == 0u64)
-            || (exact_int && im100 >= 11u64 && im100 <= 19u64)
-            || (v == 2u64 && fm100 >= 11u64 && fm100 <= 19u64)
-        {
-            return PluralCategory.Zero
-        }
-        if (exact_int && im10 == 1u64 && im100 != 11u64)
-            || (v == 2u64 && fm10 == 1u64 && fm100 != 11u64)
-            || (v != 2u64 && fm10 == 1u64)
-        {
-            return PluralCategory.One
-        }
-        return PluralCategory.Other
-    }
-
-    // Welsh (all 6 CLDR categories)
-    if lang == "cy" {
-        if exact_int {
-            if i == 0u64 { return PluralCategory.Zero }
-            if i == 1u64 { return PluralCategory.One }
-            if i == 2u64 { return PluralCategory.Two }
-            if i == 3u64 { return PluralCategory.Few }
-            if i == 6u64 { return PluralCategory.Many }
-        }
-        return PluralCategory.Other
-    }
-
-    // `one: i = 0 or n = 1` (Hindi, Bengali, Persian, Gujarati, Kannada, Marathi, Zulu, Amharic)
+    if lang == "fr" { return CardinalRuleKind.Fr }
+    if lang == "es" { return CardinalRuleKind.Es }
+    if lang == "it" { return CardinalRuleKind.It }
+    if lang == "ru" || lang == "uk" { return CardinalRuleKind.RuUk }
+    if lang == "pl" { return CardinalRuleKind.Pl }
+    if lang == "cs" || lang == "sk" { return CardinalRuleKind.CsSk }
+    if lang == "hr" || lang == "sr" || lang == "bs" { return CardinalRuleKind.HrSrBs }
+    if lang == "sl" { return CardinalRuleKind.Sl }
+    if lang == "ar" { return CardinalRuleKind.Ar }
+    if lang == "he" || lang == "iw" { return CardinalRuleKind.He }
+    if lang == "ro" { return CardinalRuleKind.Ro }
+    if lang == "lt" { return CardinalRuleKind.Lt }
+    if lang == "lv" { return CardinalRuleKind.Lv }
+    if lang == "cy" { return CardinalRuleKind.Cy }
     if lang == "hi" || lang == "bn" || lang == "fa" || lang == "gu"
         || lang == "kn" || lang == "mr" || lang == "zu" || lang == "am"
     {
-        if i == 0u64 || (i == 1u64 && exact_int) {
-            return PluralCategory.One
-        }
-        return PluralCategory.Other
+        return CardinalRuleKind.HiBn
     }
-
-    // `one: n = 1` (Turkish, Hungarian, Greek, Bulgarian, Basque, Afrikaans, Albanian, Azerbaijani, etc.)
     if lang == "tr" || lang == "hu" || lang == "el" || lang == "bg"
         || lang == "eu" || lang == "af" || lang == "sq" || lang == "az"
         || lang == "ku" || lang == "ka" || lang == "ta" || lang == "te"
         || lang == "ml"
     {
-        if i == 1u64 && exact_int {
-            return PluralCategory.One
-        }
-        return PluralCategory.Other
+        return CardinalRuleKind.TrHu
     }
-
-    // Germanic & default fallback (`en`, `de`, `nl`, `sv`, `da`, `nb`, `no`, `nn`, `fi`, `et`, `ca`, `gl`, `sw`, `ur`, ...)
-    if i == 1u64 && v == 0u64 {
-        PluralCategory.One
-    } else {
-        PluralCategory.Other
-    }
+    CardinalRuleKind.GermanicOne
 }
 
-// ============================================================================
-// CLDR Ordinal Plural Rules (LDML Part 3)
-// ============================================================================
-
-priv fn select_ordinal(loc: Locale, ops: PluralOperands) -> PluralCategory {
+/// Classify a normalized `Locale` into its ordinal plural rule family (computed once per bundle).
+priv fn classify_ordinal(loc: Locale) -> OrdinalRuleKind {
     let lang: view str = loc.language
-    let i: u64 = ops.i
-    let exact_int: bool = ops.t == 0u64
-
-    if !exact_int {
-        return PluralCategory.Other
-    }
-
-    if lang == "en" {
-        let m10: u64 = i % 10u64
-        let m100: u64 = i % 100u64
-        if m10 == 1u64 && m100 != 11u64 { return PluralCategory.One }
-        if m10 == 2u64 && m100 != 12u64 { return PluralCategory.Two }
-        if m10 == 3u64 && m100 != 13u64 { return PluralCategory.Few }
-        return PluralCategory.Other
-    }
-
+    if lang == "en" { return OrdinalRuleKind.En }
     if lang == "fr" || lang == "ro" || lang == "ga" || lang == "lo"
         || lang == "ms" || lang == "vi" || lang == "sq" || lang == "hy"
     {
-        if i == 1u64 { return PluralCategory.One }
-        return PluralCategory.Other
+        return OrdinalRuleKind.FrRo
     }
-
-    if lang == "sv" {
-        let m10: u64 = i % 10u64
-        let m100: u64 = i % 100u64
-        if (m10 == 1u64 || m10 == 2u64) && m100 != 11u64 && m100 != 12u64 {
-            return PluralCategory.One
-        }
-        return PluralCategory.Other
-    }
-
-    if lang == "it" {
-        if i == 11u64 || i == 8u64 || i == 80u64 || i == 800u64 {
-            return PluralCategory.Many
-        }
-        return PluralCategory.Other
-    }
-
-    if lang == "hu" {
-        if i == 1u64 || i == 5u64 {
-            return PluralCategory.One
-        }
-        return PluralCategory.Other
-    }
-
-    if lang == "uk" {
-        if (i % 10u64) == 3u64 && (i % 100u64) != 13u64 {
-            return PluralCategory.Few
-        }
-        return PluralCategory.Other
-    }
-
-    if lang == "ca" {
-        if i == 1u64 || i == 3u64 { return PluralCategory.One }
-        if i == 2u64 { return PluralCategory.Two }
-        if i == 4u64 { return PluralCategory.Few }
-        return PluralCategory.Other
-    }
-
-    if lang == "cy" {
-        if i == 0u64 || i == 7u64 || i == 8u64 || i == 9u64 { return PluralCategory.Zero }
-        if i == 1u64 { return PluralCategory.One }
-        if i == 2u64 { return PluralCategory.Two }
-        if i == 3u64 || i == 4u64 { return PluralCategory.Few }
-        if i == 5u64 || i == 6u64 { return PluralCategory.Many }
-        return PluralCategory.Other
-    }
-
-    if lang == "hi" {
-        if i == 1u64 { return PluralCategory.One }
-        if i == 2u64 || i == 3u64 { return PluralCategory.Two }
-        if i == 4u64 { return PluralCategory.Few }
-        if i == 6u64 { return PluralCategory.Many }
-        return PluralCategory.Other
-    }
-
-    if lang == "bn" {
-        if i == 1u64 || i == 5u64 || (i >= 7u64 && i <= 10u64) { return PluralCategory.One }
-        if i == 2u64 || i == 3u64 { return PluralCategory.Two }
-        if i == 4u64 { return PluralCategory.Few }
-        if i == 6u64 { return PluralCategory.Many }
-        return PluralCategory.Other
-    }
-
-    if lang == "ka" {
-        if i == 1u64 { return PluralCategory.One }
-        let m100: u64 = i % 100u64
-        if i == 0u64 || (m100 >= 2u64 && m100 <= 20u64)
-            || m100 == 40u64 || m100 == 60u64 || m100 == 80u64
-        {
-            return PluralCategory.Many
-        }
-        return PluralCategory.Other
-    }
-
-    // Known locales whose CLDR ordinal rules have only `other`
+    if lang == "sv" { return OrdinalRuleKind.Sv }
+    if lang == "it" { return OrdinalRuleKind.It }
+    if lang == "hu" { return OrdinalRuleKind.Hu }
+    if lang == "uk" { return OrdinalRuleKind.Uk }
+    if lang == "ca" { return OrdinalRuleKind.Ca }
+    if lang == "cy" { return OrdinalRuleKind.Cy }
+    if lang == "hi" { return OrdinalRuleKind.Hi }
+    if lang == "bn" { return OrdinalRuleKind.Bn }
+    if lang == "ka" { return OrdinalRuleKind.Ka }
     if lang == "pt" || lang == "es" || lang == "de" || lang == "nl"
         || lang == "da" || lang == "nb" || lang == "no" || lang == "nn"
         || lang == "fi" || lang == "et" || lang == "ru" || lang == "pl"
@@ -814,14 +563,247 @@ priv fn select_ordinal(loc: Locale, ops: PluralOperands) -> PluralCategory {
         || lang == "eu" || lang == "gl" || lang == "af" || lang == "ur"
         || lang == "sw" || lang == "ta" || lang == "te" || lang == "ml"
     {
+        return OrdinalRuleKind.OtherOnly
+    }
+    OrdinalRuleKind.En
+}
+
+/// Ultra-fast integer cardinal plural selection using pre-classified `CardinalRuleKind`
+/// (zero string comparisons, zero `PluralOperands` construction, zero `to_f64()`).
+@inline
+priv fn select_cardinal_i64_kind(kind: CardinalRuleKind, val: i64) -> PluralCategory {
+    match kind {
+        .GermanicOne => if val == 1i64 || val == -1i64 { PluralCategory.One } else { PluralCategory.Other },
+        .NoPlural => PluralCategory.Other,
+        .TrHu => if val == 1i64 || val == -1i64 { PluralCategory.One } else { PluralCategory.Other },
+        .HiBn => if val == 0i64 || val == 1i64 || val == -1i64 { PluralCategory.One } else { PluralCategory.Other },
+        _ => select_cardinal_kind(kind, PluralOperands.from_i64(val)),
+    }
+}
+
+/// Evaluate CLDR cardinal rules from a pre-classified `CardinalRuleKind`.
+priv fn select_cardinal_kind(kind: CardinalRuleKind, ops: PluralOperands) -> PluralCategory {
+    let i: u64 = ops.i
+    let v: u64 = ops.v
+    let f: u64 = ops.f
+    let t: u64 = ops.t
+    let exact_int: bool = t == 0u64
+
+    match kind {
+        .GermanicOne => if i == 1u64 && v == 0u64 { PluralCategory.One } else { PluralCategory.Other },
+        .NoPlural => PluralCategory.Other,
+        .PtPt => {
+            if i == 1u64 && v == 0u64 { return PluralCategory.One }
+            if is_million_multiple(ops) { return PluralCategory.Many }
+            PluralCategory.Other
+        }
+        .PtBr | .Fr => {
+            if i == 0u64 || i == 1u64 { return PluralCategory.One }
+            if is_million_multiple(ops) { return PluralCategory.Many }
+            PluralCategory.Other
+        }
+        .Es => {
+            if i == 1u64 && exact_int { return PluralCategory.One }
+            if is_million_multiple(ops) { return PluralCategory.Many }
+            PluralCategory.Other
+        }
+        .It => {
+            if i == 1u64 && v == 0u64 { return PluralCategory.One }
+            if is_million_multiple(ops) { return PluralCategory.Many }
+            PluralCategory.Other
+        }
+        .RuUk => {
+            if v == 0u64 {
+                let m10: u64 = i % 10u64
+                let m100: u64 = i % 100u64
+                if m10 == 1u64 && m100 != 11u64 { return PluralCategory.One }
+                if m10 >= 2u64 && m10 <= 4u64 && !(m100 >= 12u64 && m100 <= 14u64) { return PluralCategory.Few }
+                if m10 == 0u64 || (m10 >= 5u64 && m10 <= 9u64) || (m100 >= 11u64 && m100 <= 14u64) {
+                    return PluralCategory.Many
+                }
+            }
+            PluralCategory.Other
+        }
+        .Pl => {
+            if v == 0u64 {
+                let m10: u64 = i % 10u64
+                let m100: u64 = i % 100u64
+                if i == 1u64 { return PluralCategory.One }
+                if m10 >= 2u64 && m10 <= 4u64 && !(m100 >= 12u64 && m100 <= 14u64) { return PluralCategory.Few }
+                if (i != 1u64 && m10 <= 1u64)
+                    || (m10 >= 5u64 && m10 <= 9u64)
+                    || (m100 >= 12u64 && m100 <= 14u64)
+                {
+                    return PluralCategory.Many
+                }
+            }
+            PluralCategory.Other
+        }
+        .CsSk => {
+            if i == 1u64 && v == 0u64 { return PluralCategory.One }
+            if i >= 2u64 && i <= 4u64 && v == 0u64 { return PluralCategory.Few }
+            if v != 0u64 { return PluralCategory.Many }
+            PluralCategory.Other
+        }
+        .HrSrBs => {
+            let im10: u64 = i % 10u64
+            let im100: u64 = i % 100u64
+            let fm10: u64 = f % 10u64
+            let fm100: u64 = f % 100u64
+            if (v == 0u64 && im10 == 1u64 && im100 != 11u64) || (fm10 == 1u64 && fm100 != 11u64) {
+                return PluralCategory.One
+            }
+            if (v == 0u64 && im10 >= 2u64 && im10 <= 4u64 && !(im100 >= 12u64 && im100 <= 14u64))
+                || (fm10 >= 2u64 && fm10 <= 4u64 && !(fm100 >= 12u64 && fm100 <= 14u64))
+            {
+                return PluralCategory.Few
+            }
+            PluralCategory.Other
+        }
+        .Sl => {
+            let m100: u64 = i % 100u64
+            if v == 0u64 && m100 == 1u64 { return PluralCategory.One }
+            if v == 0u64 && m100 == 2u64 { return PluralCategory.Two }
+            if (v == 0u64 && (m100 == 3u64 || m100 == 4u64)) || v != 0u64 { return PluralCategory.Few }
+            PluralCategory.Other
+        }
+        .Ar => {
+            if i == 0u64 && exact_int { return PluralCategory.Zero }
+            if i == 1u64 && exact_int { return PluralCategory.One }
+            if i == 2u64 && exact_int { return PluralCategory.Two }
+            if exact_int {
+                let m100: u64 = i % 100u64
+                if m100 >= 3u64 && m100 <= 10u64 { return PluralCategory.Few }
+                if m100 >= 11u64 && m100 <= 99u64 { return PluralCategory.Many }
+            }
+            PluralCategory.Other
+        }
+        .He => {
+            if (i == 1u64 && v == 0u64) || (i == 0u64 && v != 0u64) { return PluralCategory.One }
+            if i == 2u64 && v == 0u64 { return PluralCategory.Two }
+            PluralCategory.Other
+        }
+        .Ro => {
+            if i == 1u64 && v == 0u64 { return PluralCategory.One }
+            if v != 0u64 || (exact_int && i == 0u64)
+                || (exact_int && i != 1u64 && (i % 100u64) >= 1u64 && (i % 100u64) <= 19u64)
+            {
+                return PluralCategory.Few
+            }
+            PluralCategory.Other
+        }
+        .Lt => {
+            let m10: u64 = i % 10u64
+            let m100: u64 = i % 100u64
+            if exact_int && m10 == 1u64 && !(m100 >= 11u64 && m100 <= 19u64) { return PluralCategory.One }
+            if exact_int && m10 >= 2u64 && m10 <= 9u64 && !(m100 >= 11u64 && m100 <= 19u64) { return PluralCategory.Few }
+            if f != 0u64 { return PluralCategory.Many }
+            PluralCategory.Other
+        }
+        .Lv => {
+            let im10: u64 = i % 10u64
+            let im100: u64 = i % 100u64
+            let fm10: u64 = f % 10u64
+            let fm100: u64 = f % 100u64
+            if (exact_int && im10 == 0u64)
+                || (exact_int && im100 >= 11u64 && im100 <= 19u64)
+                || (v == 2u64 && fm100 >= 11u64 && fm100 <= 19u64)
+            {
+                return PluralCategory.Zero
+            }
+            if (exact_int && im10 == 1u64 && im100 != 11u64)
+                || (v == 2u64 && fm10 == 1u64 && fm100 != 11u64)
+                || (v != 2u64 && fm10 == 1u64)
+            {
+                return PluralCategory.One
+            }
+            PluralCategory.Other
+        }
+        .Cy => {
+            if exact_int {
+                if i == 0u64 { return PluralCategory.Zero }
+                if i == 1u64 { return PluralCategory.One }
+                if i == 2u64 { return PluralCategory.Two }
+                if i == 3u64 { return PluralCategory.Few }
+                if i == 6u64 { return PluralCategory.Many }
+            }
+            PluralCategory.Other
+        }
+        .HiBn => if i == 0u64 || (i == 1u64 && exact_int) { PluralCategory.One } else { PluralCategory.Other },
+        .TrHu => if i == 1u64 && exact_int { PluralCategory.One } else { PluralCategory.Other },
+    }
+}
+
+/// Evaluate CLDR ordinal rules from a pre-classified `OrdinalRuleKind`.
+priv fn select_ordinal_kind(kind: OrdinalRuleKind, ops: PluralOperands) -> PluralCategory {
+    let i: u64 = ops.i
+    if ops.t != 0u64 {
         return PluralCategory.Other
     }
+    match kind {
+        .En => {
+            let m10: u64 = i % 10u64
+            let m100: u64 = i % 100u64
+            if m10 == 1u64 && m100 != 11u64 { return PluralCategory.One }
+            if m10 == 2u64 && m100 != 12u64 { return PluralCategory.Two }
+            if m10 == 3u64 && m100 != 13u64 { return PluralCategory.Few }
+            PluralCategory.Other
+        }
+        .FrRo => if i == 1u64 { PluralCategory.One } else { PluralCategory.Other },
+        .Sv => {
+            let m10: u64 = i % 10u64
+            let m100: u64 = i % 100u64
+            if (m10 == 1u64 || m10 == 2u64) && m100 != 11u64 && m100 != 12u64 { PluralCategory.One } else { PluralCategory.Other }
+        }
+        .It => if i == 11u64 || i == 8u64 || i == 80u64 || i == 800u64 { PluralCategory.Many } else { PluralCategory.Other },
+        .Hu => if i == 1u64 || i == 5u64 { PluralCategory.One } else { PluralCategory.Other },
+        .Uk => if (i % 10u64) == 3u64 && (i % 100u64) != 13u64 { PluralCategory.Few } else { PluralCategory.Other },
+        .Ca => {
+            if i == 1u64 || i == 3u64 { return PluralCategory.One }
+            if i == 2u64 { return PluralCategory.Two }
+            if i == 4u64 { return PluralCategory.Few }
+            PluralCategory.Other
+        }
+        .Cy => {
+            if i == 0u64 || i == 7u64 || i == 8u64 || i == 9u64 { return PluralCategory.Zero }
+            if i == 1u64 { return PluralCategory.One }
+            if i == 2u64 { return PluralCategory.Two }
+            if i == 3u64 || i == 4u64 { return PluralCategory.Few }
+            if i == 5u64 || i == 6u64 { return PluralCategory.Many }
+            PluralCategory.Other
+        }
+        .Hi => {
+            if i == 1u64 { return PluralCategory.One }
+            if i == 2u64 || i == 3u64 { return PluralCategory.Two }
+            if i == 4u64 { return PluralCategory.Few }
+            if i == 6u64 { return PluralCategory.Many }
+            PluralCategory.Other
+        }
+        .Bn => {
+            if i == 1u64 || i == 5u64 || (i >= 7u64 && i <= 10u64) { return PluralCategory.One }
+            if i == 2u64 || i == 3u64 { return PluralCategory.Two }
+            if i == 4u64 { return PluralCategory.Few }
+            if i == 6u64 { return PluralCategory.Many }
+            PluralCategory.Other
+        }
+        .Ka => {
+            if i == 1u64 { return PluralCategory.One }
+            let m100: u64 = i % 100u64
+            if i == 0u64 || (m100 >= 2u64 && m100 <= 20u64)
+                || m100 == 40u64 || m100 == 60u64 || m100 == 80u64
+            {
+                return PluralCategory.Many
+            }
+            PluralCategory.Other
+        }
+        .OtherOnly => PluralCategory.Other,
+    }
+}
 
-    // Unknown locale falls back to English ordinal rules (matching fluent-rs negotiation fallback).
-    let m10: u64 = i % 10u64
-    let m100: u64 = i % 100u64
-    if m10 == 1u64 && m100 != 11u64 { return PluralCategory.One }
-    if m10 == 2u64 && m100 != 12u64 { return PluralCategory.Two }
-    if m10 == 3u64 && m100 != 13u64 { return PluralCategory.Few }
-    PluralCategory.Other
+priv fn select_cardinal(loc: Locale, ops: PluralOperands) -> PluralCategory {
+    select_cardinal_kind(classify_cardinal(loc), ops)
+}
+
+priv fn select_ordinal(loc: Locale, ops: PluralOperands) -> PluralCategory {
+    select_ordinal_kind(classify_ordinal(loc), ops)
 }

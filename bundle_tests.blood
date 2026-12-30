@@ -426,3 +426,102 @@ test "bundle format_pattern write_pattern FluentResource and DATETIME fields" {
     assert fmt_msg(db, "fields", .Some(da.clone())).0 == "Sat, July 04, 2026, 09:08:07"
     assert fmt_msg(db, "pre70", .Some(da)).0 == "12/31/69"
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_zero_alloc_paths(b: FluentBundle, mut errs: Vec<FluentError>) {
+    let loc1: Locale = Locale.parse("en")
+    let loc2: Locale = Locale.parse("en-US")
+    assert loc1.language == "en" && loc2.language == "en" && loc2.territory == "US"
+
+    let args: FluentArgs = FluentArgs.with_capacity(4u64)
+    args.set_str("name", "Alice")
+    args.set_int("count", 1i64)
+    args.set_str("tier", "pro")
+    args.set_str("os", "linux")
+    args.set_str("tier", "team")
+    assert args.len() == 4u64
+    assert args.contains("count") && !args.contains("missing")
+    assert args.get_view("os").is_some()
+
+    let .Some(s1) = b.format_message("plain", .None, mut errs) else { assert false; return }
+    assert s1 == "Aurora"
+    let .Some(s2) = b.format_attribute("plan", "badge", .Some(move args), mut errs) else {
+        assert false
+        return
+    }
+    assert s2 == "TEAM"
+    assert errs.is_empty()
+}
+
+test "bundle v0.2.0 zero-alloc fast paths and regressions" {
+    let ftl: str = "plain = Aurora\nplan = Plan\n    .badge = { $$tier ->\n        [pro] PRO\n        [team] TEAM\n       *[free] FREE\n    }\n"
+    let b: FluentBundle = make_bundle("en-US", ftl, false)
+    let errs: Vec<FluentError> = Vec.new()
+    hot_zero_alloc_paths(b, mut errs)
+
+    // Verify get_message_view works seamlessly after add_ftl
+    let b_view: FluentBundle = FluentBundle.new("en-US")
+    b_view.set_use_isolating(false)
+    b_view.add_ftl("hello = Hi { $$name }!\n")?
+    let .Some(mv) = b_view.get_message_view("hello") else { assert false; return }
+    assert mv.id.name == "hello"
+
+    // FluentArgs promotion (> 4 entries), overwrites before/after promotion, and with_capacity(> 4)
+    let fa: FluentArgs = FluentArgs.new()
+    fa.set_str("k0", "v0")
+    fa.set_int("k1", 10i64)
+    fa.set_str("k2", "v2")
+    fa.set_str("k3", "v3")
+    fa.set_int("k1", 11i64)
+    assert fa.len() == 4u64 && fa.keys_view().len() == 4u64 && fa.values_view().len() == 4u64
+    fa.set_str("k4", "v4") // promotes to SecureMap
+    fa.set_int("k5", 55i64)
+    fa.set_str("k0", "v0-new")
+    assert fa.len() == 6u64
+    assert fa.contains("k0") && fa.contains("k5") && !fa.contains("k6")
+    assert fa.get_cloned("k0") == .Some(FluentValue.Str("v0-new"))
+    assert fa.get_cloned("k1") == .Some(FluentValue.Int(11i64))
+    assert fa.get_cloned("k4") == .Some(FluentValue.Str("v4"))
+    assert fa.get_cloned("k5") == .Some(FluentValue.Int(55i64))
+    assert fa.keys_view().len() == 6u64 && fa.values_view().len() == 6u64
+
+    let big: FluentArgs = FluentArgs.with_capacity(10u64)
+    assert big.is_empty()
+    big.set_str("a", "1")
+    big.set_str("b", "2")
+    assert big.len() == 2u64 && big.get_cloned("b") == .Some(FluentValue.Str("2"))
+
+    // Term table promotion (> 8 terms) + duplicate rejection + override
+    let many_terms_ftl: str = "-t0 = T0\n-t1 = T1\n-t2 = T2\n-t3 = T3\n-t4 = T4\n-t5 = T5\n-t6 = T6\n-t7 = T7\n-t8 = T8\n-t9 = T9\nuse-terms = { -t0 }-{ -t8 }-{ -t9 }\n"
+    let tb: FluentBundle = FluentBundle.new("en-US")
+    tb.set_use_isolating(false)
+    tb.add_ftl(many_terms_ftl)?
+    assert tb.has_term("t0") && tb.has_term("t8") && tb.has_term("t9") && !tb.has_term("t10")
+    assert fmt_msg(tb, "use-terms", .None).0 == "T0-T8-T9"
+    let dup_failed: bool = try {
+        tb.add_ftl("-t9 = DUP\n")?
+        false
+    } catch {
+        BundleErrors { .. } => true,
+    }
+    assert dup_failed
+    let _ = tb.add_ftl_overriding("-t9 = NEW9\n")
+    assert fmt_msg(tb, "use-terms", .None).0 == "T0-T8-NEW9"
+
+    // Parameterized leaf term fast path respects max_placeables accounting & nested term isolation
+    let pt_ftl: str = "-tier = { $$t ->\n    [pro] Pro\n   *[free] Free\n}\n-outer = { -inner }:{ $$a }\n-inner = { $$a }\nm-tier = { -tier(t: \"pro\") }\nm-nest = { -outer(a: \"X\") }\n"
+    let pb: FluentBundle = make_bundle("en-US", pt_ftl, false)
+    assert fmt_msg(pb, "m-tier", .None).0 == "Pro"
+    assert fmt_msg(pb, "m-nest", .None).0 == "{$$a}:X"
+    pb.set_max_placeables(1u64)
+    let (_, pe) = fmt_msg(pb, "m-tier", .None)
+    assert pe.len() == 1u64 && pe[0u64] == FluentError.Resolver(ResolverError.TooManyPlaceables)
+
+    // Single-line pattern fast path vs column-0 `{` multiline continuation and CRLF
+    let ml_ftl: str = "col0 = First\n{ $$x }\ncrlf = Hello { $$x }\r\n    World\r\n"
+    let mb: FluentBundle = make_bundle("en-US", ml_ftl, false)
+    let ma: FluentArgs = FluentArgs.new()
+    ma.set_str("x", "!")
+    assert fmt_msg(mb, "col0", .Some(ma.clone())).0 == "First\n!"
+    assert fmt_msg(mb, "crlf", .Some(ma)).0 == "Hello !\nWorld"
+}
