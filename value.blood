@@ -495,87 +495,200 @@ pub fn variant_key_matches(key: FluentValue, selector: FluentValue, locale: Loca
 }
 
 // ============================================================================
-// FluentArgs — HashDoS-resistant typed argument map (`std.SecureMap`)
+// FluentArgs — Small-map fast path (<= 8 entries) + SecureMap promotion
 // ============================================================================
 
-/// Typed map of variable arguments (`$name -> FluentValue`) backed by `std.SecureMap`.
+priv const FLUENT_ARGS_SMALL_MAX: u64 = 8u64
+
+/// Typed map of variable arguments (`$name -> FluentValue`).
+/// Uses a zero-hash linear fast path for `<= 8` entries and automatically promotes
+/// to `std.SecureMap` for larger maps (preserving HashDoS protection).
 pub struct FluentArgs {
-    priv entries: std.SecureMap<str, FluentValue>,
+    priv small_keys: Vec<str>,
+    priv small_vals: Vec<FluentValue>,
+    priv map: Option<std.SecureMap<str, FluentValue>>,
+    priv sip_key: std.crypto.SipKey,
 }
 
 /// Construct an empty `FluentArgs` map.
 pub fn FluentArgs.new() -> FluentArgs {
-    FluentArgs { entries: std.SecureMap.with_key<str, FluentValue>(fluent_sip_key()) }
+    FluentArgs {
+        small_keys: Vec.new(),
+        small_vals: Vec.new(),
+        map: .None,
+        sip_key: fluent_sip_key(),
+    }
 }
 
 /// Construct an empty `FluentArgs` map with pre-allocated capacity.
 pub fn FluentArgs.with_capacity(cap: u64) -> FluentArgs {
-    FluentArgs {
-        entries: std.SecureMap.with_key_and_capacity<str, FluentValue>(fluent_sip_key(), cap),
+    let key: std.crypto.SipKey = fluent_sip_key()
+    if cap > FLUENT_ARGS_SMALL_MAX {
+        FluentArgs {
+            small_keys: Vec.new(),
+            small_vals: Vec.new(),
+            map: .Some(std.SecureMap.with_key_and_capacity<str, FluentValue>(key, cap)),
+            sip_key: key,
+        }
+    } else {
+        FluentArgs {
+            small_keys: Vec.with_capacity(cap),
+            small_vals: Vec.with_capacity(cap),
+            map: .None,
+            sip_key: key,
+        }
     }
 }
 
 /// Construct an empty `FluentArgs` map with a caller-supplied SipHash key.
 pub fn FluentArgs.with_key(key: std.crypto.SipKey) -> FluentArgs {
-    FluentArgs { entries: std.SecureMap.with_key<str, FluentValue>(key) }
+    FluentArgs {
+        small_keys: Vec.new(),
+        small_vals: Vec.new(),
+        map: .None,
+        sip_key: key,
+    }
+}
+
+priv fn FluentArgs.promote(mut a: FluentArgs) {
+    if a.map.is_some() {
+        return
+    }
+    let m: std.SecureMap<str, FluentValue> =
+        std.SecureMap.with_key_and_capacity<str, FluentValue>(a.sip_key, a.small_keys.len() + 4u64)
+    let ks: Vec<str> = std.mem.replace(mut a.small_keys, Vec.new())
+    let vs: Vec<FluentValue> = std.mem.replace(mut a.small_vals, Vec.new())
+    let n: u64 = ks.len()
+    for i in 0u64..n {
+        m.insert(ks[i].clone(), vs[i].clone())
+    }
+    a.map = .Some(move m)
 }
 
 /// Number of arguments stored.
 pub fn FluentArgs.len(a: FluentArgs) -> u64 {
-    a.entries.len()
+    match a.map {
+        .Some(m) => m.len(),
+        .None => a.small_keys.len(),
+    }
 }
 
 /// True when no arguments are stored.
 pub fn FluentArgs.is_empty(a: FluentArgs) -> bool {
-    a.entries.is_empty()
+    match a.map {
+        .Some(m) => m.is_empty(),
+        .None => a.small_keys.is_empty(),
+    }
 }
 
 /// True when an argument named `key` is present.
 pub fn FluentArgs.contains(a: FluentArgs, key: str) -> bool {
-    a.entries.contains_str(key)
+    match a.map {
+        .Some(m) => m.contains_str(key),
+        .None => {
+            let i: u64 = 0u64
+            let n: u64 = a.small_keys.len()
+            while i < n {
+                if a.small_keys[i] == key {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+    }
 }
 
 /// Insert or replace an argument value.
 pub fn FluentArgs.set(mut a: FluentArgs, key: str, move value: FluentValue) {
-    a.entries.insert(key.clone(), move value)
+    if a.map.is_some() {
+        let prev = std.mem.replace(mut a.map, .None)
+        if move prev is .Some(m) {
+            m.insert(key.clone(), move value)
+            a.map = .Some(move m)
+        }
+        return
+    }
+    let i: u64 = 0u64
+    let n: u64 = a.small_keys.len()
+    while i < n {
+        if a.small_keys[i] == key {
+            a.small_vals[i] = move value
+            return
+        }
+        i += 1u64
+    }
+    if n >= FLUENT_ARGS_SMALL_MAX {
+        a.promote()
+        let prev = std.mem.replace(mut a.map, .None)
+        if move prev is .Some(m) {
+            m.insert(key.clone(), move value)
+            a.map = .Some(move m)
+        }
+        return
+    }
+    a.small_keys.push(key.clone())
+    a.small_vals.push(move value)
 }
 
 /// Convenience setter for a string argument.
 pub fn FluentArgs.set_str(mut a: FluentArgs, key: str, value: str) {
-    a.entries.insert(key.clone(), FluentValue.Str(value.clone()))
+    a.set(key, FluentValue.Str(value.clone()))
 }
 
 /// Convenience setter for an integer (`i64`) argument.
 pub fn FluentArgs.set_int(mut a: FluentArgs, key: str, value: i64) {
-    a.entries.insert(key.clone(), FluentValue.Int(value))
+    a.set(key, FluentValue.Int(value))
 }
 
 /// Convenience setter for a floating-point (`f64`) argument.
 pub fn FluentArgs.set_float(mut a: FluentArgs, key: str, value: f64) {
-    a.entries.insert(key.clone(), FluentValue.Float(value))
+    a.set(key, FluentValue.Float(value))
 }
 
 /// Convenience setter for a formatted `FluentNumber` argument.
 pub fn FluentArgs.set_number(mut a: FluentArgs, key: str, move num: FluentNumber) {
-    a.entries.insert(key.clone(), FluentValue.Number(move num))
+    a.set(key, FluentValue.Number(move num))
 }
 
 /// Borrow a stored `FluentValue` by name without cloning.
 pub fn FluentArgs.get_view(a: FluentArgs, key: str) -> Option<view FluentValue> {
-    a.entries.get_view_str(key)
+    match a.map {
+        .Some(m) => m.get_view_str(key),
+        .None => {
+            let i: u64 = 0u64
+            let n: u64 = a.small_keys.len()
+            while i < n {
+                if a.small_keys[i] == key {
+                    return .Some(a.small_vals[i])
+                }
+                i += 1u64
+            }
+            .None
+        }
+    }
 }
 
 /// Look up and clone a stored `FluentValue` by name.
 pub fn FluentArgs.get_cloned(a: FluentArgs, key: str) -> Option<FluentValue> {
-    a.entries.get_cloned_str(key)
+    match a.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
 }
 
 /// Borrow the keys slice in insertion order.
 pub fn FluentArgs.keys_view(a: FluentArgs) -> [str] {
-    a.entries.keys_view()
+    match a.map {
+        .Some(m) => m.keys_view(),
+        .None => a.small_keys.view_of(),
+    }
 }
 
 /// Borrow the values slice in insertion order.
 pub fn FluentArgs.values_view(a: FluentArgs) -> [FluentValue] {
-    a.entries.values_view()
+    match a.map {
+        .Some(m) => m.values_view(),
+        .None => a.small_vals.view_of(),
+    }
 }

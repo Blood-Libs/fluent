@@ -85,6 +85,9 @@ pub fn FluentResource.from_str_with_errors(source: str) -> (FluentResource, Vec<
 /// Collection of localization messages, terms, and functions for a locale.
 pub struct FluentBundle {
     pub locales: Vec<Locale>,
+    priv primary_loc: Locale,
+    priv cardinal_rules: PluralRules,
+    priv ordinal_rules: PluralRules,
     priv resources: Vec<Resource>,
     priv messages: std.SecureMap<str, EntryLoc>,
     priv terms: std.SecureMap<str, EntryLoc>,
@@ -124,8 +127,18 @@ pub fn FluentBundle.with_key(locale_tag: str, key: std.crypto.SipKey) -> FluentB
 }
 
 priv fn FluentBundle.from_locales(move locales: Vec<Locale>, key: std.crypto.SipKey) -> FluentBundle {
+    let primary_loc: Locale = if locales.is_empty() {
+        Locale.default()
+    } else {
+        locales[0u64].clone()
+    }
+    let cardinal_rules: PluralRules = PluralRules.from_locale(primary_loc, PluralRuleType.Cardinal)
+    let ordinal_rules: PluralRules = PluralRules.from_locale(primary_loc, PluralRuleType.Ordinal)
     FluentBundle {
         locales: move locales,
+        primary_loc: move primary_loc,
+        cardinal_rules: move cardinal_rules,
+        ordinal_rules: move ordinal_rules,
         resources: Vec.new(),
         messages: std.SecureMap.with_key<str, EntryLoc>(key),
         terms: std.SecureMap.with_key<str, EntryLoc>(key),
@@ -321,7 +334,7 @@ pub fn FluentBundle.write_pattern(
     args: Option<FluentArgs>,
     mut errors: Vec<FluentError>,
 ) {
-    let scope: Scope = Scope.new(b.primary_locale())
+    let scope: Scope = Scope.new()
     write_pattern_inner(b, args, mut scope, mut errors, mut out, pattern, PatternKey.Root)
 }
 
@@ -373,7 +386,7 @@ pub fn FluentBundle.format_message(
                 }
             }
             let out: std.text.Builder = std.text.Builder.with_capacity(64u64)
-            let scope: Scope = Scope.new(b.primary_locale())
+            let scope: Scope = Scope.new()
             let key: PatternKey = PatternKey.Msg { res_idx: loc.res_idx, entry_idx: loc.entry_idx }
             write_pattern_inner(b, args, mut scope, mut errors, mut out, pat, key)
             .Some(out.finish())
@@ -408,7 +421,7 @@ pub fn FluentBundle.format_attribute(
                         }
                     }
                     let out: std.text.Builder = std.text.Builder.with_capacity(64u64)
-                    let scope: Scope = Scope.new(b.primary_locale())
+                    let scope: Scope = Scope.new()
                     let key: PatternKey = PatternKey.MsgAttr {
                         res_idx: loc.res_idx,
                         entry_idx: loc.entry_idx,
@@ -429,20 +442,61 @@ pub fn FluentBundle.format_attribute(
 // ============================================================================
 
 priv struct Scope {
-    pub locale: Locale,
-    pub local_args_stack: Vec<FluentArgs>,
+    pub local_args_stack: Vec<Option<FluentArgs>>,
     pub placeables: u64,
-    pub traveled: Vec<PatternKey>,
+    pub traveled_inline: [PatternKey; 8],
+    pub traveled_len: u64,
+    pub traveled_extra: Vec<PatternKey>,
     pub dirty: bool,
 }
 
-priv fn Scope.new(move locale: Locale) -> Scope {
+priv fn Scope.new() -> Scope {
     Scope {
-        locale: move locale,
         local_args_stack: Vec.new(),
         placeables: 0u64,
-        traveled: Vec.with_capacity(4u64),
+        traveled_inline: [PatternKey.Root; 8],
+        traveled_len: 0u64,
+        traveled_extra: Vec.new(),
         dirty: false,
+    }
+}
+
+@inline
+priv fn Scope.traveled_is_empty(s: Scope) -> bool {
+    s.traveled_len == 0u64 && s.traveled_extra.is_empty()
+}
+
+@inline
+priv fn Scope.traveled_contains(s: Scope, key: PatternKey) -> bool {
+    let i: u64 = 0u64
+    while i < s.traveled_len {
+        if s.traveled_inline[i] == key {
+            return true
+        }
+        i += 1u64
+    }
+    if !s.traveled_extra.is_empty() {
+        return s.traveled_extra.contains(key)
+    }
+    false
+}
+
+@inline
+priv fn Scope.traveled_push(mut s: Scope, key: PatternKey) {
+    if s.traveled_len < 8u64 {
+        s.traveled_inline[s.traveled_len] = key
+        s.traveled_len += 1u64
+    } else {
+        s.traveled_extra.push(key)
+    }
+}
+
+@inline
+priv fn Scope.traveled_pop(mut s: Scope) {
+    if !s.traveled_extra.is_empty() {
+        let _ = s.traveled_extra.pop() catch { NotFound {} => PatternKey.Root }
+    } else if s.traveled_len > 0u64 {
+        s.traveled_len -= 1u64
     }
 }
 
@@ -492,8 +546,8 @@ priv fn write_pattern_inner(
                 if isolate {
                     let _ = out.push_scalar(BIDI_FSI)
                 }
-                if scope.traveled.is_empty() && key != PatternKey.Root {
-                    scope.traveled.push(key)
+                if scope.traveled_is_empty() && key != PatternKey.Root {
+                    scope.traveled_push(key)
                 }
                 write_expression(b, args, mut scope, mut errors, mut out, expression)
                 if scope.dirty {
@@ -519,16 +573,93 @@ priv fn track_pattern(
     key: PatternKey,
     ref_expr: InlineExpression,
 ) {
-    if scope.traveled.contains(key) {
+    if scope.traveled_contains(key) {
         errors.push(FluentError.Resolver(ResolverError.Cyclic))
         out.push_byte('{')
         write_inline_error(mut out, ref_expr)
         out.push_byte('}')
         return
     }
-    scope.traveled.push(key)
+    scope.traveled_push(key)
     write_pattern_inner(b, args, mut scope, mut errors, mut out, pat, key)
-    let _ = scope.traveled.pop() catch { NotFound {} => PatternKey.Root }
+    scope.traveled_pop()
+}
+
+priv fn match_select_variant(
+    b: FluentBundle,
+    sel_val: FluentValue,
+    variants: [Variant],
+) -> Option<u64> {
+    match sel_val {
+        .Str(sv) => {
+            for i in 0u64..variants.len() {
+                if variants[i].key is .Identifier { name } {
+                    if name == sv {
+                        return .Some(i)
+                    }
+                }
+            }
+            .None
+        }
+        .Int(n) => {
+            let cat: PluralCategory = b.cardinal_rules.select_i64(n)
+            for i in 0u64..variants.len() {
+                match variants[i].key {
+                    .Identifier { name } => {
+                        if PluralCategory.from_str(name) == .Some(cat) {
+                            return .Some(i)
+                        }
+                    }
+                    .NumberLiteral { value } => {
+                        if variant_key_matches(FluentValue.try_number(value), sel_val, b.primary_loc) {
+                            return .Some(i)
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .Float(x) => {
+            let cat: PluralCategory = b.cardinal_rules.select_f64(x)
+            for i in 0u64..variants.len() {
+                match variants[i].key {
+                    .Identifier { name } => {
+                        if PluralCategory.from_str(name) == .Some(cat) {
+                            return .Some(i)
+                        }
+                    }
+                    .NumberLiteral { value } => {
+                        if variant_key_matches(FluentValue.try_number(value), sel_val, b.primary_loc) {
+                            return .Some(i)
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .Number(num) => {
+            let cat: PluralCategory = match num.rule_type {
+                .Cardinal => b.cardinal_rules.select_operands(num.to_plural_operands()),
+                .Ordinal => b.ordinal_rules.select_operands(num.to_plural_operands()),
+            }
+            for i in 0u64..variants.len() {
+                match variants[i].key {
+                    .Identifier { name } => {
+                        if PluralCategory.from_str(name) == .Some(cat) {
+                            return .Some(i)
+                        }
+                    }
+                    .NumberLiteral { value } => {
+                        if variant_key_matches(FluentValue.try_number(value), sel_val, b.primary_loc) {
+                            return .Some(i)
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
 }
 
 priv fn write_expression(
@@ -542,30 +673,47 @@ priv fn write_expression(
     match expr {
         .Inline(inline) => write_inline(b, args, mut scope, mut errors, mut out, inline),
         .Select { selector, variants } => {
-            let sel_val: FluentValue = resolve_inline(b, args, mut scope, mut errors, selector)
-            let can_match: bool = match sel_val {
-                .Str(_) | .Int(_) | .Float(_) | .Number(_) => true,
-                _ => false,
-            }
-            if can_match {
-                for i in 0u64..variants.len() {
-                    let key_val: FluentValue = match variants[i].key {
-                        .Identifier { name } => FluentValue.Str(name.clone()),
-                        .NumberLiteral { value } => FluentValue.try_number(value),
-                    }
-                    if variant_key_matches(key_val, sel_val, scope.locale) {
-                        write_pattern_inner(
-                            b,
-                            args,
-                            mut scope,
-                            mut errors,
-                            mut out,
-                            variants[i].value,
-                            PatternKey.Root,
-                        )
-                        return
+            // Fast path when selector is a plain VariableReference: borrow without cloning FluentValue.
+            let matched_idx: Option<u64> = match selector {
+                .VariableReference { id } => {
+                    if !scope.local_args_stack.is_empty() {
+                        let top_idx: u64 = scope.local_args_stack.len() - 1u64
+                        match scope.local_args_stack[top_idx] {
+                            .Some(local_a) => match local_a.get_view(id.name) {
+                                .Some(v) => match_select_variant(b, v, variants.view_of()),
+                                .None => .None,
+                            },
+                            .None => .None,
+                        }
+                    } else if args is .Some(ext_args) {
+                        match ext_args.get_view(id.name) {
+                            .Some(v) => match_select_variant(b, v, variants.view_of()),
+                            .None => {
+                                errors.push(FluentError.Resolver(ResolverError.Reference(reference_kind_of(selector))))
+                                .None
+                            }
+                        }
+                    } else {
+                        errors.push(FluentError.Resolver(ResolverError.Reference(reference_kind_of(selector))))
+                        .None
                     }
                 }
+                _ => {
+                    let sel_val: FluentValue = resolve_inline(b, args, mut scope, mut errors, selector)
+                    match_select_variant(b, sel_val, variants.view_of())
+                }
+            }
+            if matched_idx is .Some(mi) {
+                write_pattern_inner(
+                    b,
+                    args,
+                    mut scope,
+                    mut errors,
+                    mut out,
+                    variants[mi].value,
+                    PatternKey.Root,
+                )
+                return
             }
             for i in 0u64..variants.len() {
                 if variants[i].default {
@@ -767,11 +915,11 @@ priv fn write_inline(
             }
         }
         .TermReference { id, attribute, arguments } => {
-            let resolved_named: FluentArgs = if arguments is .Some(ca) {
+            let resolved_named: Option<FluentArgs> = if arguments is .Some(ca) {
                 let (_, named) = eval_call_args(b, args, mut scope, mut errors, ca)
-                move named
+                .Some(move named)
             } else {
-                FluentArgs.new()
+                .None
             }
             scope.local_args_stack.push(move resolved_named)
 
@@ -815,11 +963,11 @@ priv fn write_inline(
                 write_ref_error(mut errors, mut out, expr)
             }
 
-            let _ = scope.local_args_stack.pop() catch { NotFound {} => FluentArgs.new() }
+            let _ = scope.local_args_stack.pop() catch { NotFound {} => .None }
         }
         .FunctionReference { id, arguments } => {
             let (pos_vals, named_vals) = eval_call_args(b, args, mut scope, mut errors, arguments)
-            match call_function(b, id.name, pos_vals, named_vals, scope.locale) {
+            match call_function(b, id.name, pos_vals, named_vals, b.primary_loc) {
                 .Some(result) => {
                     if result is .Error {
                         write_inline_error(mut out, expr)
@@ -834,16 +982,21 @@ priv fn write_inline(
             let in_term: bool = !scope.local_args_stack.is_empty()
             if in_term {
                 let top_idx: u64 = scope.local_args_stack.len() - 1u64
-                if scope.local_args_stack[top_idx].get_cloned(id.name) is .Some(val) {
-                    write_fluent_value(b, mut out, val)
+                if scope.local_args_stack[top_idx] is .Some(local_a) {
+                    if local_a.get_view(id.name) is .Some(val) {
+                        write_fluent_value(b, mut out, val)
+                    } else {
+                        out.push_byte('{')
+                        write_inline_error(mut out, expr)
+                        out.push_byte('}')
+                    }
                 } else {
-                    // Missing term parameters fall back silently (no UnknownVariable error), matching fluent-rs.
                     out.push_byte('{')
                     write_inline_error(mut out, expr)
                     out.push_byte('}')
                 }
             } else if args is .Some(ext_args) {
-                if ext_args.get_cloned(id.name) is .Some(val) {
+                if ext_args.get_view(id.name) is .Some(val) {
                     write_fluent_value(b, mut out, val)
                 } else {
                     write_ref_error(mut errors, mut out, expr)
@@ -872,8 +1025,10 @@ priv fn resolve_inline(
             let in_term: bool = !scope.local_args_stack.is_empty()
             if in_term {
                 let top_idx: u64 = scope.local_args_stack.len() - 1u64
-                if scope.local_args_stack[top_idx].get_cloned(id.name) is .Some(val) {
-                    return move val
+                if scope.local_args_stack[top_idx] is .Some(local_a) {
+                    if local_a.get_cloned(id.name) is .Some(val) {
+                        return move val
+                    }
                 }
                 return FluentValue.Error
             }
@@ -887,7 +1042,7 @@ priv fn resolve_inline(
         }
         .FunctionReference { id, arguments } => {
             let (pos_vals, named_vals) = eval_call_args(b, args, mut scope, mut errors, arguments)
-            match call_function(b, id.name, pos_vals, named_vals, scope.locale) {
+            match call_function(b, id.name, pos_vals, named_vals, b.primary_loc) {
                 .Some(result) => move result,
                 .None => {
                     errors.push(FluentError.Resolver(ResolverError.Reference(reference_kind_of(expr))))
