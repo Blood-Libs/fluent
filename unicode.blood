@@ -1,0 +1,114 @@
+/// Fast FTL string-literal escape decoder (`\"`, `\\`, `\uXXXX`, `\UXXXXXX`).
+///
+/// Uses `std.bytes.find_byte` to skip unescaped spans in bulk and writes straight into
+/// a caller-supplied `std.text.Builder` with zero intermediate allocations.
+namespace fluent
+
+/// Unicode replacement character (`U+FFFD`) emitted on invalid/surrogate escape sequences.
+priv const UNKNOWN_SCALAR: u32 = 0xFFFDu32
+
+/// Decode a single ASCII hex digit into `0..15`, or `.None` if non-hex.
+@inline
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Decode `count` hex digits starting at `bytes[start]` into a Unicode scalar,
+/// returning `U+FFFD` if truncated, non-hex, surrogate (`0xD800..=0xDFFF`), or `> 0x10FFFF`.
+priv fn decode_hex_scalar(bytes: [u8], start: u64, count: u64) -> u32 {
+    if start + count > bytes.len() {
+        return UNKNOWN_SCALAR
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..count {
+        let .Some(d) = hex_val(bytes[start + i]) else {
+            return UNKNOWN_SCALAR
+        }
+        acc = (acc << 4u32) | d
+    }
+    if acc > 0x10FFFFu32 || (acc >= 0xD800u32 && acc <= 0xDFFFu32) {
+        UNKNOWN_SCALAR
+    } else {
+        acc
+    }
+}
+
+/// Unescape FTL string-literal escapes (`\"`, `\\`, `\uXXXX`, `\UXXXXXX`) straight into `out`.
+///
+/// Matches `fluent-syntax::unicode::unescape_unicode`: valid unescaped runs are copied in
+/// contiguous ranges using `std.bytes.find_byte`; invalid escape sequences emit `U+FFFD`.
+pub fn unescape_unicode_into(mut out: std.text.Builder, input: str) {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let first_bs: u64 = std.bytes.find_byte(bytes, 0u64, n, '\\')
+    if first_bs == n {
+        out.push_str(input)
+        return
+    }
+    out.reserve(n)
+    loop (start: u64 = 0u64, ptr: u64 = first_bs) {
+        if ptr >= n {
+            if start < n {
+                out.push_str_range(input, start, n - start)
+            }
+            break
+        }
+        if ptr > start {
+            out.push_str_range(input, start, ptr - start)
+        }
+        let next: u64 = ptr + 1u64
+        if next >= n {
+            let _ = out.push_scalar(UNKNOWN_SCALAR)
+            break
+        }
+        let esc: u8 = bytes[next]
+        let raw_after: u64 = if esc == '\\' {
+            out.push_byte('\\')
+            next + 1u64
+        } else if esc == '"' {
+            out.push_byte('"')
+            next + 1u64
+        } else if esc == 'u' {
+            let cp: u32 = decode_hex_scalar(bytes, next + 1u64, 4u64)
+            let _ = out.push_scalar(cp)
+            let adv: u64 = next + 5u64
+            if adv > n { n } else { adv }
+        } else if esc == 'U' {
+            let cp: u32 = decode_hex_scalar(bytes, next + 1u64, 6u64)
+            let _ = out.push_scalar(cp)
+            let adv: u64 = next + 7u64
+            if adv > n { n } else { adv }
+        } else {
+            let _ = out.push_scalar(UNKNOWN_SCALAR)
+            next + 1u64
+        }
+        // Always align `after` to a UTF-8 scalar boundary on malformed multi-byte escape input.
+        let after: u64 = raw_after
+        while after < n && (bytes[after] & 0xC0u8) == 0x80u8 {
+            after += 1u64
+        }
+        let next_bs: u64 = if after < n { std.bytes.find_byte(bytes, after, n, '\\') } else { n }
+        continue(after, next_bs)
+    }
+}
+
+/// Unescape an FTL string literal into an owned `str`.
+/// Fast-paths inputs without any `\` by returning a clone with zero scanner work.
+pub fn unescape_unicode(input: str) -> str {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    if std.bytes.find_byte(bytes, 0u64, n, '\\') == n {
+        return input.clone()
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(n)
+    unescape_unicode_into(mut out, input)
+    out.finish()
+}

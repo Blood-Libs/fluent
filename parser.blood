@@ -1,0 +1,1220 @@
+/// Full FTL 1.0 byte-sliced recursive-descent parser with error recovery (`Entry.Junk`),
+/// multiline common-indent stripping, comment attachment, and anti-DoS depth limits.
+///
+/// Mirrors `fluent-syntax`'s grammar and recovery behavior while normalizing CRLF to LF
+/// and merging adjacent text segments into canonical `PatternElement.TextElement` nodes.
+namespace fluent
+
+/// Maximum allowed nesting depth for placeables and select expressions (anti-DoS).
+pub const MAX_PARSE_DEPTH: u64 = 128u64
+
+/// Internal mutable parser cursor passed alongside the borrowed source byte slice.
+@derive(Copy)
+priv struct Cursor {
+    pub ptr: u64,
+    pub depth: u64,
+}
+
+@derive(Copy, Eq)
+priv enum CommentLevel {
+    None,
+    Regular,
+    Group,
+    Resource,
+}
+
+@derive(Copy, Eq)
+priv enum TextRole {
+    InitialLineStart,
+    LineStart,
+    Continuation,
+}
+
+@derive(Copy, Eq)
+priv enum TextTerm {
+    LineFeed,
+    Crlf,
+    PlaceableStart,
+    Eof,
+}
+
+priv enum PatternChunk {
+    Placeable(Expression),
+    Text {
+        start: u64,
+        end: u64,
+        indent: u64,
+        role: TextRole,
+        append_lf: bool,
+    },
+}
+
+@derive(Copy)
+priv struct TextSliceResult {
+    pub start: u64,
+    pub end: u64,
+    pub is_blank: bool,
+    pub term: TextTerm,
+    pub append_lf: bool,
+}
+
+/// Strictly parse an FTL resource. Fails with `ParseErrors` (which still carries the
+/// error-recovered `resource` and all diagnostics) if any syntax error is found.
+pub fn parse(source: str) -> Resource fails { ParseErrors } {
+    let res: ParseResult = parse_with_errors(source)
+    if res.errors.is_empty() {
+        res.resource
+    } else {
+        fail ParseErrors { resource: move res.resource, errors: move res.errors }
+    }
+}
+
+/// Parse an FTL resource with full error recovery. Never traps on any UTF-8 input;
+/// malformed entries are preserved as `Entry.Junk` with corresponding `ParseError` records.
+pub fn parse_with_errors(source: str) -> ParseResult {
+    let bytes: [u8] = source
+    let n: u64 = bytes.len()
+    let c: Cursor = Cursor { ptr: 0u64, depth: 0u64 }
+    let errors: Vec<ParseError> = Vec.new()
+    let body: Vec<Entry> = Vec.with_capacity(8u64)
+
+    let _ = skip_blank_block(bytes, mut c)
+    let last_comment: Option<Comment> = .None
+    let last_blank_count: u64 = 0u64
+
+    while c.ptr < n {
+        let entry_start: u64 = c.ptr
+        let parsed: Result<Entry, ParseError> = try { parse_entry(source, bytes, mut c, entry_start)? }
+
+        let prev_comment: Option<Comment> = std.mem.replace(mut last_comment, .None)
+        match move parsed {
+            .Ok(entry) => {
+                let entry_with_comment: Entry = match move prev_comment {
+                    .Some(taken_comment) => {
+                        attach_comment_or_push(move entry, move taken_comment, last_blank_count, mut body)
+                    }
+                    .None => move entry,
+                }
+                match move entry_with_comment {
+                    .Comment(comment) => {
+                        last_comment = .Some(move comment)
+                    }
+                    other => {
+                        body.push(move other)
+                    }
+                }
+            }
+            .Err(err) => {
+                match move prev_comment {
+                    .Some(taken_comment) => body.push(Entry.Comment(move taken_comment)),
+                    .None => {}
+                }
+                skip_to_next_entry_start(bytes, mut c)
+                let junk_span: Span = Span.new(entry_start, c.ptr)
+                errors.push(ParseError {
+                    pos: err.pos,
+                    slice: .Some(junk_span),
+                    kind: move err.kind,
+                })
+                body.push(Entry.Junk {
+                    content: source[entry_start..c.ptr].clone(),
+                    span: junk_span,
+                })
+            }
+        }
+        last_blank_count = skip_blank_block(bytes, mut c)
+    }
+
+    match move last_comment {
+        .Some(trailing) => body.push(Entry.Comment(move trailing)),
+        .None => {}
+    }
+
+    ParseResult {
+        resource: Resource { body: move body },
+        errors: move errors,
+    }
+}
+
+priv fn attach_comment_or_push(
+    move entry: Entry,
+    move comment: Comment,
+    last_blank_count: u64,
+    mut body: Vec<Entry>,
+) -> Entry {
+    if last_blank_count >= 2u64 {
+        body.push(Entry.Comment(move comment))
+        return move entry
+    }
+    match move entry {
+        .Message(msg) => {
+            let Message { id, value, attributes, span, .. } = move msg
+            Entry.Message(Message {
+                id: move id,
+                value: move value,
+                attributes: move attributes,
+                comment: .Some(move comment),
+                span,
+            })
+        }
+        .Term(term) => {
+            let Term { id, value, attributes, span, .. } = move term
+            Entry.Term(Term {
+                id: move id,
+                value: move value,
+                attributes: move attributes,
+                comment: .Some(move comment),
+                span,
+            })
+        }
+        other => {
+            body.push(Entry.Comment(move comment))
+            move other
+        }
+    }
+}
+
+/// Fast runtime parser that skips comments and recovers malformed entries as `Entry.Junk`.
+/// Useful when loading FTL resources directly into a `FluentBundle`.
+pub fn parse_runtime(source: str) -> ParseResult {
+    let bytes: [u8] = source
+    let n: u64 = bytes.len()
+    let c: Cursor = Cursor { ptr: 0u64, depth: 0u64 }
+    let errors: Vec<ParseError> = Vec.new()
+    let body: Vec<Entry> = Vec.with_capacity(8u64)
+
+    let _ = skip_blank_block(bytes, mut c)
+
+    while c.ptr < n {
+        let entry_start: u64 = c.ptr
+        if bytes[c.ptr] == '#' {
+            skip_comment_runtime(bytes, mut c)
+            let _ = skip_blank_block(bytes, mut c)
+            continue
+        }
+        let parsed: Result<Entry, ParseError> = try { parse_entry_no_comment(source, bytes, mut c, entry_start)? }
+        match move parsed {
+            .Ok(entry) => body.push(move entry),
+            .Err(err) => {
+                skip_to_next_entry_start(bytes, mut c)
+                let junk_span: Span = Span.new(entry_start, c.ptr)
+                errors.push(ParseError {
+                    pos: err.pos,
+                    slice: .Some(junk_span),
+                    kind: err.kind,
+                })
+                body.push(Entry.Junk {
+                    content: source[entry_start..c.ptr].clone(),
+                    span: junk_span,
+                })
+            }
+        }
+        let _ = skip_blank_block(bytes, mut c)
+    }
+
+    ParseResult {
+        resource: Resource { body: move body },
+        errors: move errors,
+    }
+}
+
+// ============================================================================
+// Low-level byte cursor helpers
+// ============================================================================
+
+@inline
+priv fn err_at(move kind: ParseErrorKind, pos: u64) -> ParseError {
+    ParseError { pos: Span.new(pos, pos + 1u64), slice: .None, kind: move kind }
+}
+
+@inline
+priv fn err_span(move kind: ParseErrorKind, start: u64, end: u64) -> ParseError {
+    ParseError { pos: Span.new(start, end), slice: .None, kind: move kind }
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline
+priv fn is_ascii_ident_cont(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '-' || b == '_'
+}
+
+@inline
+priv fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+@inline
+priv fn is_pattern_cont(b: u8) -> bool {
+    b != '.' && b != '}' && b != '[' && b != '*'
+}
+
+@inline
+priv fn is_callee_name(name: str) -> bool {
+    let b: [u8] = name
+    for i in 0u64..b.len() {
+        let ch: u8 = b[i]
+        if !((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// Advance past one full UTF-8 scalar starting at `pos` so slices never split a codepoint.
+priv fn next_char_boundary(bytes: [u8], pos: u64) -> u64 {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        return n
+    }
+    let p: u64 = pos + 1u64
+    while p < n && (bytes[p] & 0xC0u8) == 0x80u8 {
+        p += 1u64
+    }
+    p
+}
+
+@inline
+priv fn is_byte_at(bytes: [u8], pos: u64, expected: u8) -> bool {
+    pos < bytes.len() && bytes[pos] == expected
+}
+
+@inline
+priv fn take_byte_if(bytes: [u8], mut c: Cursor, expected: u8) -> bool {
+    if c.ptr < bytes.len() && bytes[c.ptr] == expected {
+        c.ptr += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn expect_byte(bytes: [u8], mut c: Cursor, expected: u8) -> () fails { ParseError } requires expected < 128u8 {
+    if c.ptr < bytes.len() && bytes[c.ptr] == expected {
+        c.ptr += 1u64
+    } else {
+        let tok: str = ""
+        if expected < 128u8 {
+            tok.push_byte(expected)
+        }
+        fail err_at(ParseErrorKind.ExpectedToken { token: move tok }, c.ptr)
+    }
+}
+
+@inline
+priv fn is_eol(bytes: [u8], pos: u64) -> bool {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        true
+    } else if bytes[pos] == '\n' {
+        true
+    } else if bytes[pos] == '\r' && pos + 1u64 < n && bytes[pos + 1u64] == '\n' {
+        true
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn skip_eol(bytes: [u8], mut c: Cursor) -> bool {
+    let n: u64 = bytes.len()
+    if c.ptr >= n {
+        false
+    } else if bytes[c.ptr] == '\n' {
+        c.ptr += 1u64
+        true
+    } else if bytes[c.ptr] == '\r' && c.ptr + 1u64 < n && bytes[c.ptr + 1u64] == '\n' {
+        c.ptr += 2u64
+        true
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn skip_blank_inline(bytes: [u8], mut c: Cursor) -> u64 {
+    let start: u64 = c.ptr
+    let n: u64 = bytes.len()
+    while c.ptr < n && bytes[c.ptr] == ' ' {
+        c.ptr += 1u64
+    }
+    c.ptr - start
+}
+
+priv fn skip_blank(bytes: [u8], mut c: Cursor) {
+    let n: u64 = bytes.len()
+    while c.ptr < n {
+        let b: u8 = bytes[c.ptr]
+        if b == ' ' || b == '\n' {
+            c.ptr += 1u64
+        } else if b == '\r' && c.ptr + 1u64 < n && bytes[c.ptr + 1u64] == '\n' {
+            c.ptr += 2u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_blank_block(bytes: [u8], mut c: Cursor) -> u64 {
+    let count: u64 = 0u64
+    while c.ptr < bytes.len() {
+        let start: u64 = c.ptr
+        let _ = skip_blank_inline(bytes, mut c)
+        if !skip_eol(bytes, mut c) {
+            c.ptr = start
+            break
+        }
+        count += 1u64
+    }
+    count
+}
+
+priv fn skip_to_next_entry_start(bytes: [u8], mut c: Cursor) {
+    let n: u64 = bytes.len()
+    while c.ptr < n {
+        let at_new_line: bool = c.ptr == 0u64 || bytes[c.ptr - 1u64] == '\n'
+        let b: u8 = bytes[c.ptr]
+        if at_new_line && (is_ascii_alpha(b) || b == '-' || b == '#') {
+            break
+        }
+        let next_nl: u64 = std.bytes.find_byte(bytes, c.ptr, n, '\n')
+        if next_nl >= n {
+            c.ptr = n
+            break
+        }
+        c.ptr = next_nl + 1u64
+    }
+}
+
+// ============================================================================
+// Entries, Comments, Messages, Terms, Attributes
+// ============================================================================
+
+priv fn parse_entry(source: str, bytes: [u8], mut c: Cursor, entry_start: u64) -> Entry fails { ParseError } {
+    if c.ptr < bytes.len() && bytes[c.ptr] == '#' {
+        let (comment, level) = parse_comment(source, bytes, mut c)?
+        match level {
+            .Regular => Entry.Comment(move comment),
+            .Group => Entry.GroupComment(move comment),
+            .Resource => Entry.ResourceComment(move comment),
+            .None => Entry.Comment(move comment),
+        }
+    } else {
+        parse_entry_no_comment(source, bytes, mut c, entry_start)?
+    }
+}
+
+priv fn parse_entry_no_comment(source: str, bytes: [u8], mut c: Cursor, entry_start: u64) -> Entry fails { ParseError } {
+    if c.ptr < bytes.len() && bytes[c.ptr] == '-' {
+        Entry.Term(parse_term(source, bytes, mut c, entry_start)?)
+    } else {
+        Entry.Message(parse_message(source, bytes, mut c, entry_start)?)
+    }
+}
+
+priv fn comment_level_len(lvl: CommentLevel) -> u64 {
+    match lvl {
+        .None => 0u64,
+        .Regular => 1u64,
+        .Group => 2u64,
+        .Resource => 3u64,
+    }
+}
+
+priv fn read_comment_level(bytes: [u8], mut c: Cursor) -> CommentLevel {
+    if take_byte_if(bytes, mut c, '#') {
+        if take_byte_if(bytes, mut c, '#') {
+            if take_byte_if(bytes, mut c, '#') {
+                return CommentLevel.Resource
+            }
+            return CommentLevel.Group
+        }
+        return CommentLevel.Regular
+    }
+    CommentLevel.None
+}
+
+priv fn read_comment_line(source: str, bytes: [u8], mut c: Cursor) -> str {
+    let start: u64 = c.ptr
+    let n: u64 = bytes.len()
+    let nl: u64 = std.bytes.find_byte(bytes, c.ptr, n, '\n')
+    let end: u64 = if nl < n {
+        if nl > start && bytes[nl - 1u64] == '\r' {
+            nl - 1u64
+        } else {
+            nl
+        }
+    } else {
+        n
+    }
+    c.ptr = end
+    source[start..end].clone()
+}
+
+priv fn parse_comment(source: str, bytes: [u8], mut c: Cursor) -> (Comment, CommentLevel) fails { ParseError } {
+    let level: CommentLevel = CommentLevel.None
+    let content: Vec<str> = Vec.with_capacity(2u64)
+    let n: u64 = bytes.len()
+
+    while c.ptr < n {
+        let line_level: CommentLevel = read_comment_level(bytes, mut c)
+        if line_level == CommentLevel.None {
+            if c.ptr > 0u64 {
+                c.ptr -= 1u64
+            }
+            break
+        } else if level != CommentLevel.None && line_level != level {
+            c.ptr -= comment_level_len(line_level)
+            break
+        }
+
+        level = line_level
+
+        if c.ptr == n {
+            if content.is_empty() {
+                content.push("")
+            }
+            break
+        } else if is_eol(bytes, c.ptr) {
+            content.push(read_comment_line(source, bytes, mut c))
+        } else {
+            if !take_byte_if(bytes, mut c, ' ') {
+                if content.is_empty() {
+                    fail err_at(ParseErrorKind.ExpectedToken { token: " " }, c.ptr)
+                } else {
+                    c.ptr -= comment_level_len(line_level)
+                    break
+                }
+            }
+            content.push(read_comment_line(source, bytes, mut c))
+        }
+        let _ = skip_eol(bytes, mut c)
+    }
+
+    (Comment { content: move content }, level)
+}
+
+priv fn skip_comment_runtime(bytes: [u8], mut c: Cursor) {
+    let n: u64 = bytes.len()
+    while c.ptr < n {
+        let nl: u64 = std.bytes.find_byte(bytes, c.ptr, n, '\n')
+        if nl >= n {
+            c.ptr = n
+            break
+        }
+        c.ptr = nl + 1u64
+        if c.ptr < n && bytes[c.ptr] == '#' {
+            continue
+        }
+        break
+    }
+}
+
+priv fn parse_message(source: str, bytes: [u8], mut c: Cursor, entry_start: u64) -> Message fails { ParseError } {
+    let id: Identifier = parse_identifier(source, bytes, mut c)?
+    let _ = skip_blank_inline(bytes, mut c)
+    expect_byte(bytes, mut c, '=')?
+    let pattern: Option<Pattern> = parse_pattern(source, bytes, mut c)?
+    let _ = skip_blank_block(bytes, mut c)
+    let attributes: Vec<Attribute> = parse_attributes(source, bytes, mut c)
+
+    if pattern.is_none() && attributes.is_empty() {
+        fail err_span(
+            ParseErrorKind.ExpectedMessageField { entry_id: id.name.clone() },
+            entry_start,
+            c.ptr,
+        )
+    }
+
+    Message {
+        id: move id,
+        value: move pattern,
+        attributes: move attributes,
+        comment: .None,
+        span: Span.new(entry_start, c.ptr),
+    }
+}
+
+priv fn parse_term(source: str, bytes: [u8], mut c: Cursor, entry_start: u64) -> Term fails { ParseError } {
+    expect_byte(bytes, mut c, '-')?
+    let id: Identifier = parse_identifier(source, bytes, mut c)?
+    let _ = skip_blank_inline(bytes, mut c)
+    expect_byte(bytes, mut c, '=')?
+    let _ = skip_blank_inline(bytes, mut c)
+
+    let pattern: Option<Pattern> = parse_pattern(source, bytes, mut c)?
+    let _ = skip_blank_block(bytes, mut c)
+    let attributes: Vec<Attribute> = parse_attributes(source, bytes, mut c)
+
+    let .Some(value) = move pattern else {
+        fail err_span(
+            ParseErrorKind.ExpectedTermField { entry_id: id.name.clone() },
+            entry_start,
+            c.ptr,
+        )
+    }
+
+    Term {
+        id: move id,
+        value: move value,
+        attributes: move attributes,
+        comment: .None,
+        span: Span.new(entry_start, c.ptr),
+    }
+}
+
+priv fn parse_attributes(source: str, bytes: [u8], mut c: Cursor) -> Vec<Attribute> {
+    let attrs: Vec<Attribute> = Vec.new()
+    while c.ptr < bytes.len() {
+        let line_start: u64 = c.ptr
+        let _ = skip_blank_inline(bytes, mut c)
+        if !take_byte_if(bytes, mut c, '.') {
+            c.ptr = line_start
+            break
+        }
+        let res: Result<Attribute, ParseError> = try { parse_attribute(source, bytes, mut c)? }
+        match move res {
+            .Ok(attr) => attrs.push(move attr),
+            .Err(_) => {
+                c.ptr = line_start
+                break
+            }
+        }
+    }
+    attrs
+}
+
+priv fn parse_attribute(source: str, bytes: [u8], mut c: Cursor) -> Attribute fails { ParseError } {
+    let id: Identifier = parse_identifier(source, bytes, mut c)?
+    let _ = skip_blank_inline(bytes, mut c)
+    expect_byte(bytes, mut c, '=')?
+    let pattern: Option<Pattern> = parse_pattern(source, bytes, mut c)?
+    let .Some(value) = move pattern else {
+        fail err_at(ParseErrorKind.MissingValue, c.ptr)
+    }
+    Attribute { id: move id, value: move value }
+}
+
+// ============================================================================
+// Identifiers, Numbers, Variants, Placeables, Expressions
+// ============================================================================
+
+priv fn parse_identifier(source: str, bytes: [u8], mut c: Cursor) -> Identifier fails { ParseError } {
+    if c.ptr >= bytes.len() || !is_ascii_alpha(bytes[c.ptr]) {
+        fail err_at(ParseErrorKind.ExpectedCharRange { range: "a-zA-Z" }, c.ptr)
+    }
+    c.ptr += 1u64
+    parse_identifier_unchecked(source, bytes, mut c)
+}
+
+priv fn parse_identifier_unchecked(source: str, bytes: [u8], mut c: Cursor) -> Identifier {
+    let start: u64 = c.ptr - 1u64
+    let n: u64 = bytes.len()
+    let p: u64 = c.ptr
+    while p < n && is_ascii_ident_cont(bytes[p]) {
+        p += 1u64
+    }
+    c.ptr = p
+    Identifier { name: source[start..p].clone() }
+}
+
+priv fn parse_attribute_accessor(source: str, bytes: [u8], mut c: Cursor) -> Option<Identifier> fails { ParseError } {
+    if take_byte_if(bytes, mut c, '.') {
+        .Some(parse_identifier(source, bytes, mut c)?)
+    } else {
+        .None
+    }
+}
+
+priv fn skip_digits(bytes: [u8], mut c: Cursor) -> () fails { ParseError } {
+    let start: u64 = c.ptr
+    let n: u64 = bytes.len()
+    while c.ptr < n && is_ascii_digit(bytes[c.ptr]) {
+        c.ptr += 1u64
+    }
+    if c.ptr == start {
+        fail err_at(ParseErrorKind.ExpectedCharRange { range: "0-9" }, c.ptr)
+    }
+}
+
+priv fn parse_number_literal(source: str, bytes: [u8], mut c: Cursor) -> str fails { ParseError } {
+    let start: u64 = c.ptr
+    let _ = take_byte_if(bytes, mut c, '-')
+    skip_digits(bytes, mut c)?
+    if take_byte_if(bytes, mut c, '.') {
+        skip_digits(bytes, mut c)?
+    }
+    source[start..c.ptr].clone()
+}
+
+priv fn skip_unicode_escape(source: str, bytes: [u8], mut c: Cursor, count: u64) -> () fails { ParseError } {
+    let start: u64 = c.ptr
+    let n: u64 = bytes.len()
+    for _ in 0u64..count {
+        if c.ptr < n && is_ascii_hexdigit(bytes[c.ptr]) {
+            c.ptr += 1u64
+        } else {
+            break
+        }
+    }
+    if c.ptr - start != count {
+        let end: u64 = next_char_boundary(bytes, c.ptr)
+        fail err_at(
+            ParseErrorKind.InvalidUnicodeEscapeSequence { seq: source[start..end].clone() },
+            c.ptr,
+        )
+    }
+}
+
+priv fn parse_variant_key(source: str, bytes: [u8], mut c: Cursor) -> VariantKey fails { ParseError } {
+    skip_blank(bytes, mut c)
+    let key: VariantKey = if c.ptr < bytes.len() && (is_ascii_digit(bytes[c.ptr]) || bytes[c.ptr] == '-') {
+        VariantKey.NumberLiteral { value: parse_number_literal(source, bytes, mut c)? }
+    } else {
+        let id: Identifier = parse_identifier(source, bytes, mut c)?
+        VariantKey.Identifier { name: id.name }
+    }
+    skip_blank(bytes, mut c)
+    expect_byte(bytes, mut c, ']')?
+    key
+}
+
+priv fn parse_variants(source: str, bytes: [u8], mut c: Cursor) -> Vec<Variant> fails { ParseError } {
+    let variants: Vec<Variant> = Vec.with_capacity(2u64)
+    let has_default: bool = false
+
+    while c.ptr < bytes.len() {
+        let is_default: bool = take_byte_if(bytes, mut c, '*')
+        if is_default {
+            if has_default {
+                fail err_at(ParseErrorKind.MultipleDefaultVariants, c.ptr)
+            }
+            has_default = true
+        }
+        if !take_byte_if(bytes, mut c, '[') {
+            break
+        }
+        let key: VariantKey = parse_variant_key(source, bytes, mut c)?
+        let val: Option<Pattern> = parse_pattern(source, bytes, mut c)?
+        let .Some(pattern) = move val else {
+            fail err_at(ParseErrorKind.MissingValue, c.ptr)
+        }
+        variants.push(Variant { key: move key, value: move pattern, default: is_default })
+        skip_blank(bytes, mut c)
+    }
+
+    if !has_default {
+        fail err_at(ParseErrorKind.MissingDefaultVariant, c.ptr)
+    }
+    variants
+}
+
+priv fn parse_placeable(source: str, bytes: [u8], mut c: Cursor) -> Expression fails { ParseError } {
+    if c.depth >= MAX_PARSE_DEPTH {
+        fail err_at(ParseErrorKind.MaxNestingDepthExceeded, c.ptr)
+    }
+    c.depth += 1u64
+    defer { c.depth -= 1u64 }
+
+    skip_blank(bytes, mut c)
+    let exp: Expression = parse_expression(source, bytes, mut c)?
+    let _ = skip_blank_inline(bytes, mut c)
+    expect_byte(bytes, mut c, '}')?
+
+    if exp is .Inline(.TermReference { attribute: .Some(_), .. }) {
+        fail err_at(ParseErrorKind.TermAttributeAsPlaceable, c.ptr)
+    }
+    exp
+}
+
+priv fn parse_expression(source: str, bytes: [u8], mut c: Cursor) -> Expression fails { ParseError } {
+    let exp: InlineExpression = parse_inline_expression(source, bytes, mut c, false)?
+    skip_blank(bytes, mut c)
+
+    if !is_byte_at(bytes, c.ptr, '-') || !is_byte_at(bytes, c.ptr + 1u64, '>') {
+        if exp is .TermReference { attribute: .Some(_), .. } {
+            fail err_at(ParseErrorKind.TermAttributeAsPlaceable, c.ptr)
+        }
+        return Expression.Inline(move exp)
+    }
+
+    // Validate selector expression kind per FTL 1.0 grammar.
+    match exp {
+        .MessageReference { attribute: .None, .. } => {
+            fail err_at(ParseErrorKind.MessageReferenceAsSelector, c.ptr)
+        }
+        .MessageReference { attribute: .Some(_), .. } => {
+            fail err_at(ParseErrorKind.MessageAttributeAsSelector, c.ptr)
+        }
+        .TermReference { attribute: .None, .. } => {
+            fail err_at(ParseErrorKind.TermReferenceAsSelector, c.ptr)
+        }
+        .TermReference { attribute: .Some(_), .. }
+        | .StringLiteral { .. }
+        | .NumberLiteral { .. }
+        | .VariableReference { .. }
+        | .FunctionReference { .. } => {}
+        .Placeable { .. } => {
+            fail err_at(ParseErrorKind.ExpectedSimpleExpressionAsSelector, c.ptr)
+        }
+    }
+
+    c.ptr += 2u64
+    let _ = skip_blank_inline(bytes, mut c)
+    if !skip_eol(bytes, mut c) {
+        fail err_at(ParseErrorKind.ExpectedCharRange { range: "\n | \r\n" }, c.ptr)
+    }
+    skip_blank(bytes, mut c)
+    let variants: Vec<Variant> = parse_variants(source, bytes, mut c)?
+    Expression.Select { selector: move exp, variants: move variants }
+}
+
+priv fn parse_inline_expression(
+    source: str,
+    bytes: [u8],
+    mut c: Cursor,
+    only_literal: bool,
+) -> InlineExpression fails { ParseError } {
+    let n: u64 = bytes.len()
+    if c.ptr >= n {
+        if only_literal {
+            fail err_at(ParseErrorKind.ExpectedLiteral, c.ptr)
+        }
+        fail err_at(ParseErrorKind.ExpectedInlineExpression, c.ptr)
+    }
+
+    let b: u8 = bytes[c.ptr]
+    if b == '"' {
+        c.ptr += 1u64
+        let start: u64 = c.ptr
+        while c.ptr < n {
+            let stop: u64 = std.bytes.find_byte3(bytes, c.ptr, n, '"', '\\', '\n')
+            c.ptr = stop
+            if c.ptr >= n {
+                break
+            }
+            let ch: u8 = bytes[c.ptr]
+            if ch == '"' {
+                break
+            } else if ch == '\n' {
+                fail err_at(ParseErrorKind.UnterminatedStringLiteral, c.ptr)
+            } else {
+                // Backslash escape inside string literal: \", \\, \uXXXX, \UXXXXXX
+                let esc_pos: u64 = c.ptr + 1u64
+                if esc_pos >= n {
+                    fail err_at(ParseErrorKind.UnknownEscapeSequence { seq: " " }, c.ptr)
+                }
+                let esc: u8 = bytes[esc_pos]
+                if esc == '\\' || esc == '"' {
+                    c.ptr += 2u64
+                } else if esc == 'u' {
+                    c.ptr += 2u64
+                    skip_unicode_escape(source, bytes, mut c, 4u64)?
+                } else if esc == 'U' {
+                    c.ptr += 2u64
+                    skip_unicode_escape(source, bytes, mut c, 6u64)?
+                } else {
+                    let end: u64 = next_char_boundary(bytes, esc_pos)
+                    fail err_at(
+                        ParseErrorKind.UnknownEscapeSequence { seq: source[esc_pos..end].clone() },
+                        c.ptr,
+                    )
+                }
+            }
+        }
+        expect_byte(bytes, mut c, '"')?
+        return InlineExpression.StringLiteral { value: source[start..c.ptr - 1u64].clone() }
+    }
+
+    if is_ascii_digit(b) {
+        let num: str = parse_number_literal(source, bytes, mut c)?
+        return InlineExpression.NumberLiteral { value: move num }
+    }
+
+    if b == '-' {
+        if only_literal {
+            if c.ptr + 1u64 < n && is_ascii_digit(bytes[c.ptr + 1u64]) {
+                let num: str = parse_number_literal(source, bytes, mut c)?
+                return InlineExpression.NumberLiteral { value: move num }
+            }
+            fail err_at(ParseErrorKind.ExpectedLiteral, c.ptr)
+        }
+        c.ptr += 1u64
+        if c.ptr < n && is_ascii_alpha(bytes[c.ptr]) {
+            c.ptr += 1u64
+            let id: Identifier = parse_identifier_unchecked(source, bytes, mut c)
+            let attribute: Option<Identifier> = parse_attribute_accessor(source, bytes, mut c)?
+            let arguments: Option<CallArguments> = parse_call_arguments(source, bytes, mut c)?
+            return InlineExpression.TermReference {
+                id: move id,
+                attribute: move attribute,
+                arguments: move arguments,
+            }
+        }
+        c.ptr -= 1u64
+        let num: str = parse_number_literal(source, bytes, mut c)?
+        return InlineExpression.NumberLiteral { value: move num }
+    }
+
+    if only_literal {
+        fail err_at(ParseErrorKind.ExpectedLiteral, c.ptr)
+    }
+
+    if b == '$' {
+        c.ptr += 1u64
+        let id: Identifier = parse_identifier(source, bytes, mut c)?
+        return InlineExpression.VariableReference { id: move id }
+    }
+
+    if is_ascii_alpha(b) {
+        c.ptr += 1u64
+        let id: Identifier = parse_identifier_unchecked(source, bytes, mut c)
+        let arguments: Option<CallArguments> = parse_call_arguments(source, bytes, mut c)?
+        if arguments is .Some(args) {
+            if !is_callee_name(id.name) {
+                fail err_at(ParseErrorKind.ForbiddenCallee, c.ptr)
+            }
+            return InlineExpression.FunctionReference { id: move id, arguments: move args }
+        }
+        let attribute: Option<Identifier> = parse_attribute_accessor(source, bytes, mut c)?
+        return InlineExpression.MessageReference { id: move id, attribute: move attribute }
+    }
+
+    if b == '{' {
+        c.ptr += 1u64
+        let exp: Expression = parse_placeable(source, bytes, mut c)?
+        return InlineExpression.Placeable { expression: Box.new(move exp) }
+    }
+
+    fail err_at(ParseErrorKind.ExpectedInlineExpression, c.ptr)
+}
+
+priv fn parse_call_arguments(source: str, bytes: [u8], mut c: Cursor) -> Option<CallArguments> fails { ParseError } {
+    skip_blank(bytes, mut c)
+    if !take_byte_if(bytes, mut c, '(') {
+        return .None
+    }
+
+    let positional: Vec<InlineExpression> = Vec.new()
+    let named: Vec<NamedArgument> = Vec.new()
+    let arg_names: Vec<str> = Vec.new()
+
+    skip_blank(bytes, mut c)
+
+    while c.ptr < bytes.len() {
+        if is_byte_at(bytes, c.ptr, ')') {
+            break
+        }
+
+        let expr: InlineExpression = parse_inline_expression(source, bytes, mut c, false)?
+
+        match move expr {
+            .MessageReference { id, attribute: .None } => {
+                skip_blank(bytes, mut c)
+                if take_byte_if(bytes, mut c, ':') {
+                    if arg_names.contains(id.name) {
+                        fail err_at(
+                            ParseErrorKind.DuplicatedNamedArgument { name: id.name.clone() },
+                            c.ptr,
+                        )
+                    }
+                    skip_blank(bytes, mut c)
+                    let val: InlineExpression = parse_inline_expression(source, bytes, mut c, true)?
+                    arg_names.push(id.name.clone())
+                    named.push(NamedArgument { name: move id, value: move val })
+                } else {
+                    if !arg_names.is_empty() {
+                        fail err_at(ParseErrorKind.PositionalArgumentFollowsNamed, c.ptr)
+                    }
+                    positional.push(InlineExpression.MessageReference { id: move id, attribute: .None })
+                }
+            }
+            other => {
+                if !arg_names.is_empty() {
+                    fail err_at(ParseErrorKind.PositionalArgumentFollowsNamed, c.ptr)
+                }
+                positional.push(move other)
+            }
+        }
+
+        skip_blank(bytes, mut c)
+        if !take_byte_if(bytes, mut c, ',') {
+            break
+        }
+        skip_blank(bytes, mut c)
+    }
+
+    expect_byte(bytes, mut c, ')')?
+    .Some(CallArguments { positional: move positional, named: move named })
+}
+
+// ============================================================================
+// Pattern parsing + multiline common-indent stripping + text merging
+// ============================================================================
+
+priv fn is_bytes_all_space(bytes: [u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        if bytes[i] != ' ' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn get_text_slice(bytes: [u8], mut c: Cursor) -> TextSliceResult fails { ParseError } {
+    let start: u64 = c.ptr
+    let n: u64 = bytes.len()
+    if start >= n {
+        return TextSliceResult {
+            start,
+            end: start,
+            is_blank: true,
+            term: TextTerm.Eof,
+            append_lf: false,
+        }
+    }
+
+    let pos: u64 = std.bytes.find_byte3(bytes, start, n, '\n', '{', '}')
+    if pos >= n {
+        c.ptr = n
+        return TextSliceResult {
+            start,
+            end: n,
+            is_blank: is_bytes_all_space(bytes, start, n),
+            term: TextTerm.Eof,
+            append_lf: false,
+        }
+    }
+
+    let stop: u8 = bytes[pos]
+    if stop == '}' {
+        c.ptr = pos
+        fail err_at(ParseErrorKind.UnbalancedClosingBrace, c.ptr)
+    }
+    if stop == '{' {
+        c.ptr = pos
+        return TextSliceResult {
+            start,
+            end: pos,
+            is_blank: is_bytes_all_space(bytes, start, pos),
+            term: TextTerm.PlaceableStart,
+            append_lf: false,
+        }
+    }
+
+    // stop == '\n'
+    if pos > start && bytes[pos - 1u64] == '\r' {
+        let cr_pos: u64 = pos - 1u64
+        c.ptr = pos + 1u64
+        return TextSliceResult {
+            start,
+            end: cr_pos,
+            is_blank: is_bytes_all_space(bytes, start, cr_pos),
+            term: TextTerm.Crlf,
+            append_lf: true,
+        }
+    }
+
+    c.ptr = pos + 1u64
+    TextSliceResult {
+        start,
+        end: c.ptr,
+        is_blank: is_bytes_all_space(bytes, start, pos),
+        term: TextTerm.LineFeed,
+        append_lf: false,
+    }
+}
+
+/// Trim trailing FTL whitespace (`' '`, `'\r'`, `'\n'`) from the end of a `Builder`.
+priv fn trim_end_fluent_ws(mut buf: std.text.Builder) {
+    let len: u64 = buf.len()
+    while len > 0u64 {
+        let b: u8 = buf.byte(len - 1u64)
+        if b == ' ' || b == '\r' || b == '\n' {
+            len -= 1u64
+        } else {
+            break
+        }
+    }
+    buf.truncate(len)
+}
+
+/// Trim trailing FTL whitespace (`' '`, `'\r'`, `'\n'`) end index on a byte slice.
+priv fn trimmed_end_index(bytes: [u8], from: u64, to: u64) -> u64 {
+    let end: u64 = to
+    while end > from {
+        let b: u8 = bytes[end - 1u64]
+        if b == ' ' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    end
+}
+
+priv fn parse_pattern(source: str, bytes: [u8], mut c: Cursor) -> Option<Pattern> fails { ParseError } {
+    let chunks: Vec<PatternChunk> = Vec.with_capacity(4u64)
+    let last_non_blank: Option<u64> = .None
+    let common_indent: Option<u64> = .None
+    let n: u64 = bytes.len()
+
+    let _ = skip_blank_inline(bytes, mut c)
+
+    let role: TextRole = if skip_eol(bytes, mut c) {
+        let _ = skip_blank_block(bytes, mut c)
+        TextRole.LineStart
+    } else {
+        TextRole.InitialLineStart
+    }
+
+    while c.ptr < n {
+        if take_byte_if(bytes, mut c, '{') {
+            if role == TextRole.LineStart {
+                common_indent = .Some(0u64)
+            }
+            let exp: Expression = parse_placeable(source, bytes, mut c)?
+            last_non_blank = .Some(chunks.len())
+            chunks.push(PatternChunk.Placeable(move exp))
+            role = TextRole.Continuation
+        } else {
+            let slice_start: u64 = c.ptr
+            let indent: u64 = 0u64
+            if role == TextRole.LineStart {
+                indent = skip_blank_inline(bytes, mut c)
+                if c.ptr >= n {
+                    break
+                }
+                let cur: u8 = bytes[c.ptr]
+                if indent == 0u64 {
+                    if cur != '\n' && !(cur == '\r' && is_byte_at(bytes, c.ptr + 1u64, '\n')) {
+                        break
+                    }
+                } else if !is_pattern_cont(cur) {
+                    c.ptr = slice_start
+                    break
+                }
+            }
+
+            let ts: TextSliceResult = get_text_slice(bytes, mut c)?
+            let has_content: bool = ts.start != ts.end || ts.append_lf
+            if has_content {
+                if role == TextRole.LineStart && !ts.is_blank {
+                    match common_indent {
+                        .Some(prev) => {
+                            if indent < prev {
+                                common_indent = .Some(indent)
+                            }
+                        }
+                        .None => {
+                            common_indent = .Some(indent)
+                        }
+                    }
+                }
+                let is_eol_term: bool = ts.term == TextTerm.LineFeed || ts.term == TextTerm.Crlf
+                if role != TextRole.LineStart || !ts.is_blank || is_eol_term {
+                    if !ts.is_blank {
+                        last_non_blank = .Some(chunks.len())
+                    }
+                    chunks.push(PatternChunk.Text {
+                        start: slice_start,
+                        end: ts.end,
+                        indent,
+                        role,
+                        append_lf: ts.append_lf,
+                    })
+                }
+            }
+
+            role = match ts.term {
+                .LineFeed | .Crlf => TextRole.LineStart,
+                .PlaceableStart | .Eof => TextRole.Continuation,
+            }
+        }
+    }
+
+    let .Some(last_idx) = last_non_blank else {
+        return .None
+    }
+
+    // Materialize PatternElements: dedent line-start chunks, merge adjacent Text chunks,
+    // and trim trailing FTL whitespace from the final non-blank element.
+    let keep: u64 = last_idx + 1u64
+    let elements: Vec<PatternElement> = Vec.with_capacity(keep)
+    let pending: std.text.Builder = std.text.Builder.new()
+    let has_pending: bool = false
+
+    let i: u64 = 0u64
+    for chunk in move chunks {
+        if i >= keep {
+            break
+        }
+        let is_last: bool = i == last_idx
+        match move chunk {
+            .Placeable(expression) => {
+                if has_pending {
+                    let text: str = pending.finish()
+                    if !text.is_empty() {
+                        elements.push(PatternElement.TextElement { value: move text })
+                    }
+                    pending = std.text.Builder.new()
+                    has_pending = false
+                }
+                elements.push(PatternElement.Placeable { expression: move expression })
+            }
+            .Text { start, end, indent, role: chunk_role, append_lf } => {
+                let eff_start: u64 = if chunk_role == TextRole.LineStart {
+                    match common_indent {
+                        .Some(ci) => start + std.num.min(indent, ci),
+                        .None => start + indent,
+                    }
+                } else {
+                    start
+                }
+                // Fast path: single standalone text chunk with no pending buffer and no CRLF fixup.
+                if !has_pending && !append_lf && (is_last || i + 1u64 == keep) {
+                    let eff_end: u64 = if is_last { trimmed_end_index(bytes, eff_start, end) } else { end }
+                    if eff_end > eff_start {
+                        elements.push(PatternElement.TextElement { value: source[eff_start..eff_end].clone() })
+                    }
+                } else {
+                    if end > eff_start {
+                        pending.push_str_range(source, eff_start, end - eff_start)
+                    }
+                    if append_lf {
+                        pending.push_byte('\n')
+                    }
+                    has_pending = true
+                    if is_last {
+                        trim_end_fluent_ws(mut pending)
+                        let text: str = pending.finish()
+                        if !text.is_empty() {
+                            elements.push(PatternElement.TextElement { value: move text })
+                        }
+                        pending = std.text.Builder.new()
+                        has_pending = false
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if has_pending {
+        let text: str = pending.finish()
+        if !text.is_empty() {
+            elements.push(PatternElement.TextElement { value: move text })
+        }
+    }
+
+    .Some(Pattern { elements: move elements })
+}

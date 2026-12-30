@@ -1,0 +1,43 @@
+/// Byte-offset source span and shared deterministic SipHash key for pure (`caps: []`)
+/// HashDoS-resistant maps in `fluent`.
+namespace fluent
+
+/// Half-open byte range `[start, end)` within an FTL source string.
+@derive(Copy, Eq, Ord, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Construct a `Span` from half-open byte offsets `[start, end)`.
+@inline
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Construct an empty zero span `[0, 0)`.
+@inline
+pub fn Span.zero() -> Span {
+    Span { start: 0u64, end: 0u64 }
+}
+
+/// Byte length of the span (`0` if `end <= start`).
+@inline
+pub fn Span.len(sp: Span) -> u64 {
+    if sp.end > sp.start { sp.end - sp.start } else { 0u64 }
+}
+
+/// True when the span covers zero bytes.
+@inline
+pub fn Span.is_empty(sp: Span) -> bool {
+    sp.end <= sp.start
+}
+
+/// Deterministic SipHash-2-4 key for pure `caps: []` `std.SecureMap` instances.
+/// Callers with host randomness may pass a random `std.crypto.SipKey` to `with_key` constructors.
+priv fn fluent_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x46u8, 0x6cu8, 0x75u8, 0x65u8, 0x6eu8, 0x74u8, 0x31u8, 0x30u8,
+        0x9eu8, 0x37u8, 0x79u8, 0xb9u8, 0x7fu8, 0x4au8, 0x7cu8, 0x15u8,
+    ])
+}

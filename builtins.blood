@@ -1,0 +1,485 @@
+/// Built-in Fluent functions: `NUMBER(...)` and `DATETIME(...)`.
+///
+/// Pure Blood (`caps: []`, zero external dependencies):
+/// - `NUMBER` accepts `Int`, `Float`, or `Number` and merges standard Fluent/Intl
+///   options (`minimumFractionDigits`, `maximumFractionDigits`, `minimumIntegerDigits`,
+///   `useGrouping`, `type`, `style`, `currency`, `currencyDisplay`).
+/// - `DATETIME` parses ISO-8601 date/time strings or Unix epoch timestamps (seconds)
+///   using Howard Hinnant's exact civil-from-days algorithm and formats date/time fields
+///   with localized month and weekday tables for major locales.
+namespace fluent
+
+/// Built-in `NUMBER($value, ...)` Fluent function.
+pub fn builtin_number(positional: Vec<FluentValue>, named: FluentArgs) -> FluentValue {
+    if positional.is_empty() {
+        return FluentValue.Error
+    }
+    let .Some(num) = value_as_fluent_number(positional[0u64]) else {
+        return FluentValue.Error
+    }
+    num.merge_args(named)
+    FluentValue.Number(move num)
+}
+
+@derive(Copy, Eq)
+priv struct DateTimeParts {
+    pub year: i64,
+    pub month: u64,   // 1..=12
+    pub day: u64,     // 1..=31
+    pub hour: u64,    // 0..=23
+    pub minute: u64,  // 0..=59
+    pub second: u64,  // 0..=59
+    pub weekday: u64, // 0=Sun..=6=Sat
+    pub has_time: bool,
+}
+
+/// Convert days since Unix epoch (1970-01-01) to Gregorian (year, month, day, weekday)
+/// via Howard Hinnant's exact integer civil-from-days algorithm (works for pre-1970 too).
+priv fn civil_from_unix_seconds(secs: i64) -> DateTimeParts {
+    let day_secs: i64 = 86400i64
+    let days: i64 = if secs >= 0i64 {
+        secs / day_secs
+    } else {
+        (secs - (day_secs - 1i64)) / day_secs
+    }
+    let rem: i64 = secs - days * day_secs
+    let rem_u: u64 = rem.to_u64()
+    let hour: u64 = rem_u / 3600u64
+    let minute: u64 = (rem_u % 3600u64) / 60u64
+    let second: u64 = rem_u % 60u64
+
+    // Weekday: 1970-01-01 was Thursday (4)
+    let wd_mod: i64 = (days + 4i64) % 7i64
+    let weekday: u64 = if wd_mod < 0i64 { (wd_mod + 7i64).to_u64() } else { wd_mod.to_u64() }
+
+    let z: i64 = days + 719468i64
+    let era: i64 = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe: u64 = (z - era * 146097i64).to_u64()
+    let yoe: u64 = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y0: i64 = yoe.to_i64() + era * 400i64
+    let doy: u64 = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp: u64 = (5u64 * doy + 2u64) / 153u64
+    let day: u64 = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year: i64 = if month <= 2u64 { y0 + 1i64 } else { y0 }
+
+    DateTimeParts {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        weekday,
+        has_time: true,
+    }
+}
+
+/// Compute weekday (`0=Sun..=6=Sat`) from Gregorian `(year, month, day)` using Sakamoto's formula.
+priv fn weekday_of_date(year: i64, month: u64, day: u64) -> u64 {
+    let offsets: [u64; 12] = [0u64, 3u64, 2u64, 5u64, 0u64, 3u64, 5u64, 1u64, 4u64, 6u64, 2u64, 4u64]
+    let y: i64 = if month < 3u64 { year - 1i64 } else { year }
+    let t: i64 = offsets[month - 1u64].to_i64()
+    let raw: i64 = (y + y / 4i64 - y / 100i64 + y / 400i64 + t + day.to_i64()) % 7i64
+    if raw < 0i64 { (raw + 7i64).to_u64() } else { raw.to_u64() }
+}
+
+priv fn parse_fixed_digits(b: [u8], pos: u64, count: u64) -> Option<u64> {
+    if pos + count > b.len() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let ch: u8 = b[pos + i]
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (ch - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parse ISO-8601 date/time (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS[Z]`).
+priv fn parse_iso_datetime(s: str) -> Option<DateTimeParts> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n < 10u64 || b[4u64] != '-' || b[7u64] != '-' {
+        return .None
+    }
+    let .Some(yr) = parse_fixed_digits(b, 0u64, 4u64) else { return .None }
+    let .Some(mo) = parse_fixed_digits(b, 5u64, 2u64) else { return .None }
+    let .Some(da) = parse_fixed_digits(b, 8u64, 2u64) else { return .None }
+    if mo < 1u64 || mo > 12u64 || da < 1u64 || da > 31u64 {
+        return .None
+    }
+
+    let hour: u64 = 0u64
+    let minute: u64 = 0u64
+    let second: u64 = 0u64
+    let has_time: bool = false
+
+    if n >= 16u64 && (b[10u64] == 'T' || b[10u64] == 't' || b[10u64] == ' ') && b[13u64] == ':' {
+        let .Some(hr) = parse_fixed_digits(b, 11u64, 2u64) else { return .None }
+        let .Some(mi) = parse_fixed_digits(b, 14u64, 2u64) else { return .None }
+        if hr > 23u64 || mi > 59u64 {
+            return .None
+        }
+        hour = hr
+        minute = mi
+        has_time = true
+        if n >= 19u64 && b[16u64] == ':' {
+            let .Some(sc) = parse_fixed_digits(b, 17u64, 2u64) else { return .None }
+            if sc > 60u64 {
+                return .None
+            }
+            second = if sc == 60u64 { 59u64 } else { sc }
+        }
+    }
+
+    let year: i64 = yr.to_i64()
+    .Some(DateTimeParts {
+        year,
+        month: mo,
+        day: da,
+        hour,
+        minute,
+        second,
+        weekday: weekday_of_date(year, mo, da),
+        has_time,
+    })
+}
+
+priv fn month_name(lang: str, month: u64, short: bool) -> str {
+    let idx: u64 = if month >= 1u64 && month <= 12u64 { month - 1u64 } else { 0u64 }
+    if lang == "pt" {
+        let long_pt: [str; 12] = [
+            "janeiro", "fevereiro", "março", "abril", "maio", "junho",
+            "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
+        ]
+        let short_pt: [str; 12] = [
+            "jan.", "fev.", "mar.", "abr.", "mai.", "jun.",
+            "jul.", "ago.", "set.", "out.", "nov.", "dez.",
+        ]
+        return if short { short_pt[idx].clone() } else { long_pt[idx].clone() }
+    }
+    if lang == "es" {
+        let long_es: [str; 12] = [
+            "enero", "febrero", "marzo", "abril", "mayo", "junio",
+            "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+        ]
+        let short_es: [str; 12] = [
+            "ene", "feb", "mar", "abr", "may", "jun",
+            "jul", "ago", "sep", "oct", "nov", "dic",
+        ]
+        return if short { short_es[idx].clone() } else { long_es[idx].clone() }
+    }
+    if lang == "fr" {
+        let long_fr: [str; 12] = [
+            "janvier", "février", "mars", "avril", "mai", "juin",
+            "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+        ]
+        let short_fr: [str; 12] = [
+            "janv.", "févr.", "mars", "avr.", "mai", "juin",
+            "juil.", "août", "sept.", "oct.", "nov.", "déc.",
+        ]
+        return if short { short_fr[idx].clone() } else { long_fr[idx].clone() }
+    }
+    if lang == "de" {
+        let long_de: [str; 12] = [
+            "Januar", "Februar", "März", "April", "Mai", "Juni",
+            "Juli", "August", "September", "Oktober", "November", "Dezember",
+        ]
+        let short_de: [str; 12] = [
+            "Jan.", "Feb.", "März", "Apr.", "Mai", "Juni",
+            "Juli", "Aug.", "Sept.", "Okt.", "Nov.", "Dez.",
+        ]
+        return if short { short_de[idx].clone() } else { long_de[idx].clone() }
+    }
+    let long_en: [str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ]
+    let short_en: [str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    if short { short_en[idx].clone() } else { long_en[idx].clone() }
+}
+
+priv fn weekday_name(lang: str, wd: u64, short: bool) -> str {
+    let idx: u64 = wd % 7u64
+    if lang == "pt" {
+        let long_pt: [str; 7] = [
+            "domingo", "segunda-feira", "terça-feira", "quarta-feira",
+            "quinta-feira", "sexta-feira", "sábado",
+        ]
+        let short_pt: [str; 7] = ["dom.", "seg.", "ter.", "qua.", "qui.", "sex.", "sáb."]
+        return if short { short_pt[idx].clone() } else { long_pt[idx].clone() }
+    }
+    if lang == "es" {
+        let long_es: [str; 7] = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"]
+        let short_es: [str; 7] = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"]
+        return if short { short_es[idx].clone() } else { long_es[idx].clone() }
+    }
+    if lang == "fr" {
+        let long_fr: [str; 7] = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"]
+        let short_fr: [str; 7] = ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."]
+        return if short { short_fr[idx].clone() } else { long_fr[idx].clone() }
+    }
+    if lang == "de" {
+        let long_de: [str; 7] = ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"]
+        let short_de: [str; 7] = ["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."]
+        return if short { short_de[idx].clone() } else { long_de[idx].clone() }
+    }
+    let long_en: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let short_en: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    if short { short_en[idx].clone() } else { long_en[idx].clone() }
+}
+
+priv fn push_2d(mut out: std.text.Builder, n: u64) {
+    if n < 10u64 {
+        out.push_byte('0')
+    }
+    out.push_u64(n)
+}
+
+priv fn get_opt_str(named: FluentArgs, key: str) -> Option<str> {
+    if named.get_view(key) is .Some(val) {
+        match val {
+            .Str(s) => .Some(s.clone()),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+/// Built-in `DATETIME($value, ...)` Fluent function.
+pub fn builtin_datetime(positional: Vec<FluentValue>, named: FluentArgs, locale: Locale) -> FluentValue {
+    if positional.is_empty() {
+        return FluentValue.Error
+    }
+
+    let dt_opt: Option<DateTimeParts> = match positional[0u64] {
+        .Str(s) => parse_iso_datetime(s),
+        .Int(secs) => .Some(civil_from_unix_seconds(secs)),
+        .Float(secs) => if std.f64.is_finite(secs) {
+            .Some(civil_from_unix_seconds(std.f64.trunc(secs).to_i64()))
+        } else {
+            .None
+        },
+        .Number(num) => if std.f64.is_finite(num.value) {
+            .Some(civil_from_unix_seconds(std.f64.trunc(num.value).to_i64()))
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+
+    let .Some(dt) = dt_opt else {
+        return FluentValue.Error
+    }
+
+    let date_style: Option<str> = get_opt_str(named, "dateStyle")
+    let time_style: Option<str> = get_opt_str(named, "timeStyle")
+    let opt_weekday: Option<str> = get_opt_str(named, "weekday")
+    let opt_year: Option<str> = get_opt_str(named, "year")
+    let opt_month: Option<str> = get_opt_str(named, "month")
+    let opt_day: Option<str> = get_opt_str(named, "day")
+    let opt_hour: Option<str> = get_opt_str(named, "hour")
+    let opt_minute: Option<str> = get_opt_str(named, "minute")
+    let opt_second: Option<str> = get_opt_str(named, "second")
+    let opt_hour12: Option<str> = get_opt_str(named, "hour12")
+
+    let has_explicit_fields: bool = opt_weekday.is_some()
+        || opt_year.is_some()
+        || opt_month.is_some()
+        || opt_day.is_some()
+        || opt_hour.is_some()
+        || opt_minute.is_some()
+        || opt_second.is_some()
+
+    let out: std.text.Builder = std.text.Builder.with_capacity(40u64)
+    let lang: view str = locale.language
+
+    if date_style.is_none() && time_style.is_none() && !has_explicit_fields {
+        // Default: medium date style
+        format_date_style(mut out, dt, lang, "medium")
+        return FluentValue.Str(out.finish())
+    }
+
+    if date_style is .Some(ds) {
+        format_date_style(mut out, dt, lang, ds)
+    } else if opt_weekday.is_some() || opt_year.is_some() || opt_month.is_some() || opt_day.is_some() {
+        format_date_fields(mut out, dt, lang, opt_weekday, opt_year, opt_month, opt_day)
+    }
+
+    if time_style is .Some(ts) {
+        if !out.is_empty() {
+            out.push_str(", ")
+        }
+        let use_12h: bool = match opt_hour12 {
+            .Some(v) => v == "true",
+            .None => lang == "en" && locale.territory != "GB",
+        }
+        let show_sec: bool = ts == "medium" || ts == "long" || ts == "full"
+        format_time_parts(mut out, dt, show_sec, use_12h)
+    } else if opt_hour.is_some() || opt_minute.is_some() || opt_second.is_some() {
+        if !out.is_empty() {
+            out.push_str(", ")
+        }
+        let use_12h: bool = match opt_hour12 {
+            .Some(v) => v == "true",
+            .None => false,
+        }
+        format_time_parts(mut out, dt, opt_second.is_some(), use_12h)
+    }
+
+    FluentValue.Str(out.finish())
+}
+
+priv fn format_date_style(mut out: std.text.Builder, dt: DateTimeParts, lang: str, style: str) {
+    if style == "short" {
+        if lang == "en" {
+            out.push_u64(dt.month)
+            out.push_byte('/')
+            out.push_u64(dt.day)
+            out.push_byte('/')
+            push_2d(mut out, (dt.year % 100i64).to_u64())
+        } else if lang == "de" {
+            push_2d(mut out, dt.day)
+            out.push_byte('.')
+            push_2d(mut out, dt.month)
+            out.push_byte('.')
+            push_2d(mut out, (dt.year % 100i64).to_u64())
+        } else if lang == "ja" || lang == "zh" {
+            out.push_i64(dt.year)
+            out.push_byte('/')
+            push_2d(mut out, dt.month)
+            out.push_byte('/')
+            push_2d(mut out, dt.day)
+        } else {
+            push_2d(mut out, dt.day)
+            out.push_byte('/')
+            push_2d(mut out, dt.month)
+            out.push_byte('/')
+            out.push_i64(dt.year)
+        }
+        return
+    }
+
+    let is_short_month: bool = style == "medium"
+    if style == "full" {
+        out.push_str(weekday_name(lang, dt.weekday, false))
+        out.push_str(", ")
+    }
+
+    if lang == "pt" || lang == "es" {
+        out.push_u64(dt.day)
+        out.push_str(" de ")
+        out.push_str(month_name(lang, dt.month, is_short_month))
+        out.push_str(" de ")
+        out.push_i64(dt.year)
+    } else if lang == "fr" {
+        out.push_u64(dt.day)
+        out.push_byte(' ')
+        out.push_str(month_name(lang, dt.month, is_short_month))
+        out.push_byte(' ')
+        out.push_i64(dt.year)
+    } else if lang == "de" {
+        out.push_u64(dt.day)
+        out.push_str(". ")
+        out.push_str(month_name(lang, dt.month, is_short_month))
+        out.push_byte(' ')
+        out.push_i64(dt.year)
+    } else if lang == "ja" || lang == "zh" {
+        out.push_i64(dt.year)
+        out.push_str("年")
+        out.push_u64(dt.month)
+        out.push_str("月")
+        out.push_u64(dt.day)
+        out.push_str("日")
+    } else {
+        out.push_str(month_name(lang, dt.month, is_short_month))
+        out.push_byte(' ')
+        out.push_u64(dt.day)
+        out.push_str(", ")
+        out.push_i64(dt.year)
+    }
+}
+
+priv fn format_date_fields(
+    mut out: std.text.Builder,
+    dt: DateTimeParts,
+    lang: str,
+    opt_weekday: Option<str>,
+    opt_year: Option<str>,
+    opt_month: Option<str>,
+    opt_day: Option<str>,
+) {
+    if opt_weekday is .Some(ws) {
+        let short_wd: bool = ws == "short" || ws == "narrow"
+        out.push_str(weekday_name(lang, dt.weekday, short_wd))
+        if opt_month.is_some() || opt_day.is_some() || opt_year.is_some() {
+            out.push_str(", ")
+        }
+    }
+    if opt_month is .Some(ms) {
+        if ms == "2-digit" {
+            push_2d(mut out, dt.month)
+        } else if ms == "numeric" {
+            out.push_u64(dt.month)
+        } else {
+            out.push_str(month_name(lang, dt.month, ms != "long"))
+        }
+    }
+    if opt_day is .Some(ds) {
+        if !out.is_empty() && !(opt_weekday.is_some() && opt_month.is_none()) {
+            out.push_byte(' ')
+        }
+        if ds == "2-digit" {
+            push_2d(mut out, dt.day)
+        } else {
+            out.push_u64(dt.day)
+        }
+    }
+    if opt_year is .Some(ys) {
+        if opt_month.is_some() || opt_day.is_some() {
+            out.push_str(", ")
+        }
+        if ys == "2-digit" {
+            push_2d(mut out, (dt.year % 100i64).to_u64())
+        } else {
+            out.push_i64(dt.year)
+        }
+    }
+}
+
+priv fn format_time_parts(mut out: std.text.Builder, dt: DateTimeParts, show_sec: bool, use_12h: bool) {
+    if use_12h {
+        let pm: bool = dt.hour >= 12u64
+        let h12: u64 = if dt.hour == 0u64 {
+            12u64
+        } else if dt.hour > 12u64 {
+            dt.hour - 12u64
+        } else {
+            dt.hour
+        }
+        out.push_u64(h12)
+        out.push_byte(':')
+        push_2d(mut out, dt.minute)
+        if show_sec {
+            out.push_byte(':')
+            push_2d(mut out, dt.second)
+        }
+        out.push_str(if pm { " PM" } else { " AM" })
+    } else {
+        push_2d(mut out, dt.hour)
+        out.push_byte(':')
+        push_2d(mut out, dt.minute)
+        if show_sec {
+            out.push_byte(':')
+            push_2d(mut out, dt.second)
+        }
+    }
+}

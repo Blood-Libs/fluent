@@ -1,0 +1,581 @@
+/// Runtime `FluentValue`, `FluentNumber`, number formatting (fraction precision,
+/// integer zero-padding, grouping, percent/currency styles), and HashDoS-resistant
+/// `FluentArgs` map (`std.SecureMap`).
+namespace fluent
+
+/// Display style for `NUMBER(...)` formatting.
+@derive(Copy, Eq, Show)
+pub enum NumberStyle {
+    Decimal,
+    Currency,
+    Percent,
+}
+
+/// Parse a `style` option (`"decimal"`, `"currency"`, `"percent"`).
+pub fn NumberStyle.from_str(s: str) -> NumberStyle {
+    if s == "currency" {
+        NumberStyle.Currency
+    } else if s == "percent" {
+        NumberStyle.Percent
+    } else {
+        NumberStyle.Decimal
+    }
+}
+
+/// Currency display format for `style: "currency"`.
+@derive(Copy, Eq, Show)
+pub enum CurrencyDisplay {
+    Symbol,
+    Code,
+    Name,
+}
+
+/// Parse a `currencyDisplay` option (`"symbol"`, `"code"`, `"name"`).
+pub fn CurrencyDisplay.from_str(s: str) -> CurrencyDisplay {
+    if s == "code" {
+        CurrencyDisplay.Code
+    } else if s == "name" {
+        CurrencyDisplay.Name
+    } else {
+        CurrencyDisplay.Symbol
+    }
+}
+
+/// Numeric value paired with Fluent/Intl number formatting options and plural rule mode.
+@derive(Eq)
+pub struct FluentNumber {
+    pub value: f64,
+    pub min_frac: Option<u64> = .None,
+    pub max_frac: Option<u64> = .None,
+    pub use_grouping: bool = false,
+    pub rule_type: PluralRuleType = PluralRuleType.Cardinal,
+    pub min_int: Option<u64> = .None,
+    pub style: NumberStyle = NumberStyle.Decimal,
+    pub currency: Option<str> = .None,
+    pub currency_display: CurrencyDisplay = CurrencyDisplay.Symbol,
+}
+
+/// Construct a default `FluentNumber` from an `f64`.
+pub fn FluentNumber.new(value: f64) -> FluentNumber {
+    FluentNumber {
+        value,
+        min_frac: .None,
+        max_frac: .None,
+        use_grouping: false,
+        rule_type: PluralRuleType.Cardinal,
+        min_int: .None,
+        style: NumberStyle.Decimal,
+        currency: .None,
+        currency_display: CurrencyDisplay.Symbol,
+    }
+}
+
+/// Construct a `FluentNumber` with explicit fraction digit bounds.
+pub fn FluentNumber.with_fraction_digits(
+    value: f64,
+    min_frac: Option<u64>,
+    max_frac: Option<u64>,
+) -> FluentNumber {
+    FluentNumber {
+        value,
+        min_frac,
+        max_frac,
+        use_grouping: false,
+        rule_type: PluralRuleType.Cardinal,
+        min_int: .None,
+        style: NumberStyle.Decimal,
+        currency: .None,
+        currency_display: CurrencyDisplay.Symbol,
+    }
+}
+
+/// Parse an FTL numeric literal string (e.g. `"-0.50"`, `"42"`) into a `FluentNumber`,
+/// preserving the number of explicit fraction digits in `min_frac`.
+pub fn FluentNumber.from_str(input: str) -> FluentNumber fails { std.Malformed } {
+    let val: f64 = std.num.parse_f64(input)?
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let dot: u64 = std.bytes.find_byte(bytes, 0u64, n, '.')
+    let mfd: Option<u64> = if dot < n { .Some(n - dot - 1u64) } else { .None }
+    FluentNumber {
+        value: val,
+        min_frac: mfd,
+        max_frac: .None,
+        use_grouping: false,
+        rule_type: PluralRuleType.Cardinal,
+        min_int: .None,
+        style: NumberStyle.Decimal,
+        currency: .None,
+        currency_display: CurrencyDisplay.Symbol,
+    }
+}
+
+/// Merge `NUMBER(...)` named options into a `FluentNumber`.
+pub fn FluentNumber.merge_args(mut num: FluentNumber, opts: FluentArgs) {
+    let keys: [str] = opts.keys_view()
+    let vals: [FluentValue] = opts.values_view()
+    for i in 0u64..keys.len() {
+        let k: view str = keys[i]
+        let v: view FluentValue = vals[i]
+        if k == "type" {
+            if v is .Str(s) {
+                num.rule_type = PluralRuleType.from_str(s)
+            }
+        } else if k == "style" {
+            if v is .Str(s) {
+                num.style = NumberStyle.from_str(s)
+            }
+        } else if k == "currency" {
+            if v is .Str(s) {
+                num.currency = .Some(s.clone())
+            }
+        } else if k == "currencyDisplay" {
+            if v is .Str(s) {
+                num.currency_display = CurrencyDisplay.from_str(s)
+            }
+        } else if k == "useGrouping" {
+            if v is .Str(s) {
+                num.use_grouping = s != "false"
+            }
+        } else if k == "minimumIntegerDigits" {
+            if value_as_u64(v) is .Some(d) {
+                num.min_int = .Some(d)
+            }
+        } else if k == "minimumFractionDigits" {
+            if value_as_u64(v) is .Some(d) {
+                num.min_frac = .Some(d)
+            }
+        } else if k == "maximumFractionDigits" {
+            if value_as_u64(v) is .Some(d) {
+                num.max_frac = .Some(d)
+            }
+        }
+    }
+}
+
+/// Runtime value passed via `FluentArgs`, returned by functions, or resolved from literals.
+@derive(Eq)
+pub enum FluentValue {
+    Str(str),
+    Int(i64),
+    Float(f64),
+    Number(FluentNumber),
+    None,
+    Error,
+}
+
+/// Convenience constructors for `FluentValue`.
+pub fn FluentValue.str(s: str) -> FluentValue {
+    FluentValue.Str(s.clone())
+}
+
+pub fn FluentValue.int(n: i64) -> FluentValue {
+    FluentValue.Int(n)
+}
+
+pub fn FluentValue.float(n: f64) -> FluentValue {
+    FluentValue.Float(n)
+}
+
+pub fn FluentValue.number(
+    value: f64,
+    min_frac: Option<u64>,
+    max_frac: Option<u64>,
+) -> FluentValue {
+    FluentValue.Number(FluentNumber.with_fraction_digits(value, min_frac, max_frac))
+}
+
+/// Parse `raw` as a `FluentNumber`, falling back to `FluentValue.Str(raw)` if non-numeric.
+pub fn FluentValue.try_number(raw: str) -> FluentValue {
+    try {
+        FluentValue.Number(FluentNumber.from_str(raw)?)
+    } catch {
+        std.Malformed { .. } => FluentValue.Str(raw.clone()),
+    }
+}
+
+/// Extract a non-negative integer count from a numeric `FluentValue` (for digit options).
+priv fn value_as_u64(v: FluentValue) -> Option<u64> {
+    match v {
+        .Int(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None },
+        .Float(x) => if std.f64.is_finite(x) && x >= 0.0 { .Some(std.f64.trunc(x).to_u64()) } else { .None },
+        .Number(num) => if std.f64.is_finite(num.value) && num.value >= 0.0 {
+            .Some(std.f64.trunc(num.value).to_u64())
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Extract raw `f64` and `PluralRuleType` from a numeric `FluentValue`.
+priv fn value_as_fluent_number(v: FluentValue) -> Option<FluentNumber> {
+    match v {
+        .Int(n) => .Some(FluentNumber.new(n.to_f64())),
+        .Float(x) => .Some(FluentNumber.new(x)),
+        .Number(num) => .Some(num.clone()),
+        _ => .None,
+    }
+}
+
+/// Compute `PluralOperands` matching a `FluentNumber` after applying fraction digit options.
+pub fn FluentNumber.to_plural_operands(num: FluentNumber) -> PluralOperands {
+    if !std.f64.is_finite(num.value) {
+        return PluralOperands { n: 0.0, i: 0u64, v: 0u64, w: 0u64, f: 0u64, t: 0u64, c: 0u64 }
+    }
+    let plain: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    format_plain_decimal_into(mut plain, num.value, num.min_frac, num.max_frac)
+    let text: str = plain.finish()
+    PluralOperands.from_str(text) ?? PluralOperands.from_f64(num.value)
+}
+
+/// Format plain decimal digits (no grouping/currency/percent) honoring `min_frac` and `max_frac`.
+priv fn format_plain_decimal_into(
+    mut out: std.text.Builder,
+    raw_val: f64,
+    min_frac: Option<u64>,
+    max_frac: Option<u64>,
+) {
+    if !std.f64.is_finite(raw_val) {
+        if std.f64.is_nan(raw_val) {
+            out.push_str("NaN")
+        } else if raw_val < 0.0 {
+            out.push_str("-Infinity")
+        } else {
+            out.push_str("Infinity")
+        }
+        return
+    }
+
+    let eff_min: u64 = min_frac ?? 0u64
+    let tmp: str = ""
+
+    match max_frac {
+        .Some(mf) => {
+            let cap_mf: u64 = std.num.min(mf, 18u64)
+            let prec: u64 = std.num.max(cap_mf, std.num.min(eff_min, 18u64))
+            std.text.push_f64(mut tmp, raw_val, prec.to_u8())
+            // Trim trailing fraction zeros down to eff_min
+            let tb: [u8] = tmp
+            let tn: u64 = tb.len()
+            let dot: u64 = std.bytes.find_byte(tb, 0u64, tn, '.')
+            if dot < tn {
+                let end: u64 = tn
+                let keep_end: u64 = dot + 1u64 + std.num.min(eff_min, tn - dot - 1u64)
+                while end > keep_end && tb[end - 1u64] == '0' {
+                    end -= 1u64
+                }
+                if end == dot + 1u64 && eff_min == 0u64 {
+                    end = dot
+                }
+                out.push_str_range(tmp, 0u64, end)
+                // If eff_min > prec (e.g. > 18), pad remaining zeros
+                if eff_min > 18u64 {
+                    let have: u64 = if end > dot { end - dot - 1u64 } else { 0u64 }
+                    if have == 0u64 && end == dot {
+                        out.push_byte('.')
+                    }
+                    for _ in have..eff_min {
+                        out.push_byte('0')
+                    }
+                }
+            } else {
+                out.push_str(tmp)
+                if eff_min > 0u64 {
+                    out.push_byte('.')
+                    for _ in 0u64..eff_min {
+                        out.push_byte('0')
+                    }
+                }
+            }
+        }
+        .None => {
+            std.text.push_f64_shortest_compact(mut tmp, raw_val)
+            let tb: [u8] = tmp
+            let tn: u64 = tb.len()
+            // Check if scientific notation appeared
+            let exp_pos: u64 = std.bytes.find_byte2(tb, 0u64, tn, 'e', 'E')
+            if exp_pos < tn {
+                out.push_str(tmp)
+                return
+            }
+            out.push_str(tmp)
+            if eff_min > 0u64 {
+                let dot: u64 = std.bytes.find_byte(tb, 0u64, tn, '.')
+                if dot < tn {
+                    let have: u64 = tn - dot - 1u64
+                    if eff_min > have {
+                        for _ in have..eff_min {
+                            out.push_byte('0')
+                        }
+                    }
+                } else {
+                    out.push_byte('.')
+                    for _ in 0u64..eff_min {
+                        out.push_byte('0')
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn currency_symbol(code: str) -> str {
+    if code == "USD" { "$" }
+    else if code == "EUR" { "€" }
+    else if code == "GBP" { "£" }
+    else if code == "JPY" || code == "CNY" { "¥" }
+    else if code == "BRL" { "R$" }
+    else if code == "INR" { "₹" }
+    else if code == "KRW" { "₩" }
+    else if code == "RUB" { "₽" }
+    else { code.clone() }
+}
+
+/// Format a `FluentNumber` directly into `out` honoring style, currency, grouping,
+/// `minimumIntegerDigits`, `minimumFractionDigits`, and `maximumFractionDigits`.
+pub fn format_number_into(mut out: std.text.Builder, num: FluentNumber) {
+    let scaled: f64 = match num.style {
+        .Percent => num.value * 100.0,
+        _ => num.value,
+    }
+
+    if !std.f64.is_finite(scaled) {
+        format_plain_decimal_into(mut out, scaled, .None, .None)
+        return
+    }
+
+    let plain_buf: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    format_plain_decimal_into(mut plain_buf, scaled, num.min_frac, num.max_frac)
+    let plain: str = plain_buf.finish()
+    let pb: [u8] = plain
+    let pn: u64 = pb.len()
+
+    let is_neg: bool = pn > 0u64 && pb[0u64] == '-'
+    let num_start: u64 = if is_neg { 1u64 } else { 0u64 }
+
+    if is_neg {
+        out.push_byte('-')
+    }
+
+    if num.style == NumberStyle.Currency {
+        if num.currency is .Some(code) {
+            match num.currency_display {
+                .Symbol => {
+                    let sym: str = currency_symbol(code)
+                    out.push_str(sym)
+                    if sym == code {
+                        out.push_byte(' ')
+                    }
+                }
+                .Code | .Name => {
+                    out.push_str(code)
+                    out.push_byte(' ')
+                }
+            }
+        }
+    }
+
+    // Separate integer and fractional parts
+    let dot: u64 = std.bytes.find_byte(pb, num_start, pn, '.')
+    let exp_pos: u64 = std.bytes.find_byte2(pb, num_start, pn, 'e', 'E')
+    if exp_pos < pn {
+        out.push_str_range(plain, num_start, pn - num_start)
+    } else {
+        let int_len: u64 = dot - num_start
+        let min_int: u64 = num.min_int ?? 1u64
+        let pad_zeros: u64 = if min_int > int_len { min_int - int_len } else { 0u64 }
+        let total_int: u64 = pad_zeros + int_len
+
+        if num.use_grouping && total_int > 3u64 {
+            let pos_in_int: u64 = 0u64
+            for _ in 0u64..pad_zeros {
+                if pos_in_int > 0u64 && ((total_int - pos_in_int) % 3u64) == 0u64 {
+                    out.push_byte(',')
+                }
+                out.push_byte('0')
+                pos_in_int += 1u64
+            }
+            for idx in num_start..dot {
+                if pos_in_int > 0u64 && ((total_int - pos_in_int) % 3u64) == 0u64 {
+                    out.push_byte(',')
+                }
+                out.push_byte(pb[idx])
+                pos_in_int += 1u64
+            }
+        } else {
+            for _ in 0u64..pad_zeros {
+                out.push_byte('0')
+            }
+            out.push_str_range(plain, num_start, int_len)
+        }
+
+        if dot < pn {
+            out.push_str_range(plain, dot, pn - dot)
+        }
+    }
+
+    if num.style == NumberStyle.Percent {
+        out.push_byte('%')
+    }
+}
+
+/// Format a `FluentNumber` into an owned `str`.
+pub fn FluentNumber.as_string(num: FluentNumber) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(24u64)
+    format_number_into(mut out, num)
+    out.finish()
+}
+
+/// Write a `FluentValue` directly into `out`.
+pub fn format_value_into(mut out: std.text.Builder, val: FluentValue) {
+    match val {
+        .Str(s) => out.push_str(s),
+        .Int(n) => out.push_i64(n),
+        .Float(x) => {
+            let tmp: str = ""
+            std.text.push_f64_shortest_compact(mut tmp, x)
+            out.push_str(tmp)
+        }
+        .Number(num) => format_number_into(mut out, num),
+        .None | .Error => {}
+    }
+}
+
+/// Format a `FluentValue` into an owned `str`.
+pub fn FluentValue.as_string(val: FluentValue) -> str {
+    match val {
+        .Str(s) => s.clone(),
+        .None | .Error => "",
+        other => {
+            let out: std.text.Builder = std.text.Builder.with_capacity(24u64)
+            format_value_into(mut out, other)
+            out.finish()
+        }
+    }
+}
+
+/// Match a select variant key against a resolved selector value using the bundle's locale
+/// CLDR plural rules (cardinal or ordinal depending on the selector's `FluentNumber.rule_type`).
+pub fn variant_key_matches(key: FluentValue, selector: FluentValue, locale: Locale) -> bool {
+    match (key, selector) {
+        (.Str(a), .Str(b)) => a == b,
+        (.Int(a), .Int(b)) => a == b,
+        (.Int(a), .Float(b)) => a.to_f64() == b,
+        (.Float(a), .Int(b)) => a == b.to_f64(),
+        (.Float(a), .Float(b)) => a == b,
+        (.Number(ka), .Number(sb)) => ka.value == sb.value && ka.min_frac == sb.min_frac,
+        (.Number(ka), .Int(sb)) => ka.value == sb.to_f64() && (ka.min_frac.is_none() || ka.min_frac == .Some(0u64)),
+        (.Number(ka), .Float(sb)) => ka.value == sb && ka.min_frac.is_none(),
+        (.Int(ka), .Number(sb)) => ka.to_f64() == sb.value && (sb.min_frac.is_none() || sb.min_frac == .Some(0u64)),
+        (.Float(ka), .Number(sb)) => ka == sb.value && sb.min_frac.is_none(),
+        (.Str(kw), .Int(n)) => {
+            let .Some(cat) = PluralCategory.from_str(kw) else {
+                return false
+            }
+            let pr: PluralRules = PluralRules.from_locale(locale, PluralRuleType.Cardinal)
+            pr.select_i64(n) == cat
+        }
+        (.Str(kw), .Float(x)) => {
+            let .Some(cat) = PluralCategory.from_str(kw) else {
+                return false
+            }
+            let pr: PluralRules = PluralRules.from_locale(locale, PluralRuleType.Cardinal)
+            pr.select_f64(x) == cat
+        }
+        (.Str(kw), .Number(num)) => {
+            let .Some(cat) = PluralCategory.from_str(kw) else {
+                return false
+            }
+            let pr: PluralRules = PluralRules.from_locale(locale, num.rule_type)
+            pr.select_operands(num.to_plural_operands()) == cat
+        }
+        _ => false,
+    }
+}
+
+// ============================================================================
+// FluentArgs — HashDoS-resistant typed argument map (`std.SecureMap`)
+// ============================================================================
+
+/// Typed map of variable arguments (`$name -> FluentValue`) backed by `std.SecureMap`.
+pub struct FluentArgs {
+    priv entries: std.SecureMap<str, FluentValue>,
+}
+
+/// Construct an empty `FluentArgs` map.
+pub fn FluentArgs.new() -> FluentArgs {
+    FluentArgs { entries: std.SecureMap.with_key<str, FluentValue>(fluent_sip_key()) }
+}
+
+/// Construct an empty `FluentArgs` map with pre-allocated capacity.
+pub fn FluentArgs.with_capacity(cap: u64) -> FluentArgs {
+    FluentArgs {
+        entries: std.SecureMap.with_key_and_capacity<str, FluentValue>(fluent_sip_key(), cap),
+    }
+}
+
+/// Construct an empty `FluentArgs` map with a caller-supplied SipHash key.
+pub fn FluentArgs.with_key(key: std.crypto.SipKey) -> FluentArgs {
+    FluentArgs { entries: std.SecureMap.with_key<str, FluentValue>(key) }
+}
+
+/// Number of arguments stored.
+pub fn FluentArgs.len(a: FluentArgs) -> u64 {
+    a.entries.len()
+}
+
+/// True when no arguments are stored.
+pub fn FluentArgs.is_empty(a: FluentArgs) -> bool {
+    a.entries.is_empty()
+}
+
+/// True when an argument named `key` is present.
+pub fn FluentArgs.contains(a: FluentArgs, key: str) -> bool {
+    a.entries.contains_str(key)
+}
+
+/// Insert or replace an argument value.
+pub fn FluentArgs.set(mut a: FluentArgs, key: str, move value: FluentValue) {
+    a.entries.insert(key.clone(), move value)
+}
+
+/// Convenience setter for a string argument.
+pub fn FluentArgs.set_str(mut a: FluentArgs, key: str, value: str) {
+    a.entries.insert(key.clone(), FluentValue.Str(value.clone()))
+}
+
+/// Convenience setter for an integer (`i64`) argument.
+pub fn FluentArgs.set_int(mut a: FluentArgs, key: str, value: i64) {
+    a.entries.insert(key.clone(), FluentValue.Int(value))
+}
+
+/// Convenience setter for a floating-point (`f64`) argument.
+pub fn FluentArgs.set_float(mut a: FluentArgs, key: str, value: f64) {
+    a.entries.insert(key.clone(), FluentValue.Float(value))
+}
+
+/// Convenience setter for a formatted `FluentNumber` argument.
+pub fn FluentArgs.set_number(mut a: FluentArgs, key: str, move num: FluentNumber) {
+    a.entries.insert(key.clone(), FluentValue.Number(move num))
+}
+
+/// Borrow a stored `FluentValue` by name without cloning.
+pub fn FluentArgs.get_view(a: FluentArgs, key: str) -> Option<view FluentValue> {
+    a.entries.get_view_str(key)
+}
+
+/// Look up and clone a stored `FluentValue` by name.
+pub fn FluentArgs.get_cloned(a: FluentArgs, key: str) -> Option<FluentValue> {
+    a.entries.get_cloned_str(key)
+}
+
+/// Borrow the keys slice in insertion order.
+pub fn FluentArgs.keys_view(a: FluentArgs) -> [str] {
+    a.entries.keys_view()
+}
+
+/// Borrow the values slice in insertion order.
+pub fn FluentArgs.values_view(a: FluentArgs) -> [FluentValue] {
+    a.entries.values_view()
+}

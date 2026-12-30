@@ -1,0 +1,281 @@
+/// Unicode CLDR plural operand (`n`, `i`, `v`, `w`, `f`, `t`) and cardinal/ordinal
+/// rule tests across 18+ world locales.
+namespace fluent
+
+test "locale tag normalization" {
+    let pt_br: Locale = Locale.parse("pt_br")
+    assert pt_br.language == "pt"
+    assert pt_br.territory == "BR"
+    assert pt_br.to_tag() == "pt-BR"
+
+    let zh: Locale = Locale.parse("zh-Hans-CN")
+    assert zh.language == "zh"
+    assert zh.territory == "CN"
+    assert zh.to_tag() == "zh-CN"
+
+    let es419: Locale = Locale.parse("ES-419")
+    assert es419.language == "es"
+    assert es419.territory == "419"
+
+    let def: Locale = Locale.parse("")
+    assert def == Locale.default()
+}
+
+test "cldr plural operands exact calculation" {
+    let o1: PluralOperands = PluralOperands.from_str("1")?
+    assert o1.i == 1u64 && o1.v == 0u64 && o1.w == 0u64 && o1.f == 0u64 && o1.t == 0u64
+
+    let o10: PluralOperands = PluralOperands.from_str("1.0")?
+    assert o10.i == 1u64 && o10.v == 1u64 && o10.w == 0u64 && o10.f == 0u64 && o10.t == 0u64
+
+    let o130: PluralOperands = PluralOperands.from_str("1.30")?
+    assert o130.i == 1u64 && o130.v == 2u64 && o130.w == 1u64 && o130.f == 30u64 && o130.t == 3u64
+
+    let o103: PluralOperands = PluralOperands.from_str("1.03")?
+    assert o103.i == 1u64 && o103.v == 2u64 && o103.w == 2u64 && o103.f == 3u64 && o103.t == 3u64
+
+    let o_neg: PluralOperands = PluralOperands.from_str("-1.230")?
+    assert o_neg.i == 1u64 && o_neg.v == 3u64 && o_neg.w == 2u64 && o_neg.f == 230u64 && o_neg.t == 23u64
+
+    // Negative i64 including i64.MIN never traps
+    let o_min: PluralOperands = PluralOperands.from_i64(std.i64.MIN)
+    assert o_min.i == 9223372036854775808u64 && o_min.v == 0u64
+
+    // with_min_frac scales visible fraction digits
+    let ext: PluralOperands = o1.with_min_frac(2u64)
+    assert ext.v == 2u64 && ext.w == 0u64 && ext.f == 0u64
+    let o13: PluralOperands = PluralOperands.from_str("1.3")?
+    let ext13: PluralOperands = o13.with_min_frac(3u64)
+    assert ext13.v == 3u64 && ext13.w == 1u64 && ext13.f == 300u64 && ext13.t == 3u64
+}
+
+test "cldr cardinal plurals en pt es fr de it" {
+    // English: one iff i == 1 && v == 0
+    let en: PluralRules = PluralRules.new("en-US", PluralRuleType.Cardinal)
+    assert en.select_i64(0i64) == PluralCategory.Other
+    assert en.select_i64(1i64) == PluralCategory.One
+    assert en.select_str("1.0")? == PluralCategory.Other
+    assert en.select_i64(2i64) == PluralCategory.Other
+
+    // Brazilian Portuguese: 0 and 1 (incl. 0.5, 1.5) are One; 1_000_000 is Many
+    let pt_br: PluralRules = PluralRules.new("pt-BR", PluralRuleType.Cardinal)
+    assert pt_br.select_i64(0i64) == PluralCategory.One
+    assert pt_br.select_str("0.5")? == PluralCategory.One
+    assert pt_br.select_i64(1i64) == PluralCategory.One
+    assert pt_br.select_str("1.5")? == PluralCategory.One
+    assert pt_br.select_i64(2i64) == PluralCategory.Other
+    assert pt_br.select_i64(1_000_000i64) == PluralCategory.Many
+
+    // European Portuguese: 0 is Other, 1 (v == 0) is One
+    let pt_pt: PluralRules = PluralRules.new("pt-PT", PluralRuleType.Cardinal)
+    assert pt_pt.select_i64(0i64) == PluralCategory.Other
+    assert pt_pt.select_i64(1i64) == PluralCategory.One
+    assert pt_pt.select_str("1.0")? == PluralCategory.Other
+    assert pt_pt.select_i64(1_000_000i64) == PluralCategory.Many
+
+    // Spanish: n == 1 (so 1 and 1.0 are One), 1_000_000 is Many
+    let es: PluralRules = PluralRules.new("es", PluralRuleType.Cardinal)
+    assert es.select_i64(0i64) == PluralCategory.Other
+    assert es.select_i64(1i64) == PluralCategory.One
+    assert es.select_str("1.0")? == PluralCategory.One
+    assert es.select_i64(2i64) == PluralCategory.Other
+    assert es.select_i64(1_000_000i64) == PluralCategory.Many
+
+    // French: i = 0..1 is One, 1_000_000 is Many
+    let fr: PluralRules = PluralRules.new("fr-FR", PluralRuleType.Cardinal)
+    assert fr.select_i64(0i64) == PluralCategory.One
+    assert fr.select_i64(1i64) == PluralCategory.One
+    assert fr.select_i64(2i64) == PluralCategory.Other
+    assert fr.select_i64(2_000_000i64) == PluralCategory.Many
+
+    // German & Italian
+    let de: PluralRules = PluralRules.new("de", PluralRuleType.Cardinal)
+    assert de.select_i64(1i64) == PluralCategory.One
+    assert de.select_str("1.0")? == PluralCategory.Other
+    assert de.select_i64(1_000_000i64) == PluralCategory.Other
+
+    let it: PluralRules = PluralRules.new("it", PluralRuleType.Cardinal)
+    assert it.select_i64(1i64) == PluralCategory.One
+    assert it.select_i64(1_000_000i64) == PluralCategory.Many
+}
+
+test "cldr cardinal plurals slavic ru uk pl cs hr sl" {
+    // Russian & Ukrainian
+    let ru: PluralRules = PluralRules.new("ru", PluralRuleType.Cardinal)
+    assert ru.select_i64(1i64) == PluralCategory.One
+    assert ru.select_i64(21i64) == PluralCategory.One
+    assert ru.select_i64(101i64) == PluralCategory.One
+    assert ru.select_i64(2i64) == PluralCategory.Few
+    assert ru.select_i64(4i64) == PluralCategory.Few
+    assert ru.select_i64(22i64) == PluralCategory.Few
+    assert ru.select_i64(0i64) == PluralCategory.Many
+    assert ru.select_i64(5i64) == PluralCategory.Many
+    assert ru.select_i64(11i64) == PluralCategory.Many
+    assert ru.select_i64(12i64) == PluralCategory.Many
+    assert ru.select_i64(14i64) == PluralCategory.Many
+    assert ru.select_i64(111i64) == PluralCategory.Many
+    assert ru.select_str("1.5")? == PluralCategory.Other
+
+    let uk: PluralRules = PluralRules.new("uk", PluralRuleType.Cardinal)
+    assert uk.select_i64(1i64) == PluralCategory.One
+    assert uk.select_i64(3i64) == PluralCategory.Few
+    assert uk.select_i64(13i64) == PluralCategory.Many
+
+    // Polish: 1 is One, 21 is Many (unlike Russian!)
+    let pl: PluralRules = PluralRules.new("pl", PluralRuleType.Cardinal)
+    assert pl.select_i64(1i64) == PluralCategory.One
+    assert pl.select_i64(2i64) == PluralCategory.Few
+    assert pl.select_i64(24i64) == PluralCategory.Few
+    assert pl.select_i64(0i64) == PluralCategory.Many
+    assert pl.select_i64(5i64) == PluralCategory.Many
+    assert pl.select_i64(12i64) == PluralCategory.Many
+    assert pl.select_i64(21i64) == PluralCategory.Many
+    assert pl.select_str("1.5")? == PluralCategory.Other
+
+    // Czech: 1 One, 2..4 Few, decimals Many, 0/5+ Other
+    let cs: PluralRules = PluralRules.new("cs", PluralRuleType.Cardinal)
+    assert cs.select_i64(1i64) == PluralCategory.One
+    assert cs.select_i64(3i64) == PluralCategory.Few
+    assert cs.select_str("1.5")? == PluralCategory.Many
+    assert cs.select_i64(0i64) == PluralCategory.Other
+    assert cs.select_i64(5i64) == PluralCategory.Other
+
+    // Croatian / Serbian (also inspects fraction digits f)
+    let hr: PluralRules = PluralRules.new("hr", PluralRuleType.Cardinal)
+    assert hr.select_i64(1i64) == PluralCategory.One
+    assert hr.select_str("0.1")? == PluralCategory.One
+    assert hr.select_i64(2i64) == PluralCategory.Few
+    assert hr.select_str("0.3")? == PluralCategory.Few
+    assert hr.select_i64(5i64) == PluralCategory.Other
+    assert hr.select_i64(11i64) == PluralCategory.Other
+
+    // Slovenian
+    let sl: PluralRules = PluralRules.new("sl", PluralRuleType.Cardinal)
+    assert sl.select_i64(1i64) == PluralCategory.One
+    assert sl.select_i64(101i64) == PluralCategory.One
+    assert sl.select_i64(2i64) == PluralCategory.Two
+    assert sl.select_i64(102i64) == PluralCategory.Two
+    assert sl.select_i64(3i64) == PluralCategory.Few
+    assert sl.select_str("1.5")? == PluralCategory.Few
+    assert sl.select_i64(5i64) == PluralCategory.Other
+}
+
+test "cldr cardinal plurals arabic hebrew welsh baltic turkish asian" {
+    // Arabic: all 6 categories
+    let ar: PluralRules = PluralRules.new("ar", PluralRuleType.Cardinal)
+    assert ar.select_i64(0i64) == PluralCategory.Zero
+    assert ar.select_i64(1i64) == PluralCategory.One
+    assert ar.select_i64(2i64) == PluralCategory.Two
+    assert ar.select_i64(3i64) == PluralCategory.Few
+    assert ar.select_i64(10i64) == PluralCategory.Few
+    assert ar.select_i64(103i64) == PluralCategory.Few
+    assert ar.select_i64(11i64) == PluralCategory.Many
+    assert ar.select_i64(99i64) == PluralCategory.Many
+    assert ar.select_i64(111i64) == PluralCategory.Many
+    assert ar.select_i64(100i64) == PluralCategory.Other
+    assert ar.select_i64(101i64) == PluralCategory.Other
+    assert ar.select_str("1.5")? == PluralCategory.Other
+
+    // Welsh: all 6 categories
+    let cy: PluralRules = PluralRules.new("cy", PluralRuleType.Cardinal)
+    assert cy.select_i64(0i64) == PluralCategory.Zero
+    assert cy.select_i64(1i64) == PluralCategory.One
+    assert cy.select_i64(2i64) == PluralCategory.Two
+    assert cy.select_i64(3i64) == PluralCategory.Few
+    assert cy.select_i64(6i64) == PluralCategory.Many
+    assert cy.select_i64(4i64) == PluralCategory.Other
+
+    // Hebrew
+    let he: PluralRules = PluralRules.new("he", PluralRuleType.Cardinal)
+    assert he.select_i64(1i64) == PluralCategory.One
+    assert he.select_str("0.5")? == PluralCategory.One
+    assert he.select_i64(2i64) == PluralCategory.Two
+    assert he.select_i64(3i64) == PluralCategory.Other
+
+    // Romanian, Lithuanian, Latvian
+    let ro: PluralRules = PluralRules.new("ro", PluralRuleType.Cardinal)
+    assert ro.select_i64(1i64) == PluralCategory.One
+    assert ro.select_i64(0i64) == PluralCategory.Few
+    assert ro.select_i64(19i64) == PluralCategory.Few
+    assert ro.select_i64(20i64) == PluralCategory.Other
+
+    let lt: PluralRules = PluralRules.new("lt", PluralRuleType.Cardinal)
+    assert lt.select_i64(1i64) == PluralCategory.One
+    assert lt.select_i64(2i64) == PluralCategory.Few
+    assert lt.select_str("1.5")? == PluralCategory.Many
+    assert lt.select_i64(11i64) == PluralCategory.Other
+
+    let lv: PluralRules = PluralRules.new("lv", PluralRuleType.Cardinal)
+    assert lv.select_i64(0i64) == PluralCategory.Zero
+    assert lv.select_i64(11i64) == PluralCategory.Zero
+    assert lv.select_i64(1i64) == PluralCategory.One
+    assert lv.select_i64(21i64) == PluralCategory.One
+    assert lv.select_i64(2i64) == PluralCategory.Other
+
+    // Turkish: 1 is One, 0 and 2 are Other
+    let tr: PluralRules = PluralRules.new("tr", PluralRuleType.Cardinal)
+    assert tr.select_i64(0i64) == PluralCategory.Other
+    assert tr.select_i64(1i64) == PluralCategory.One
+    assert tr.select_i64(2i64) == PluralCategory.Other
+
+    // Japanese, Chinese, Korean: always Other
+    let ja: PluralRules = PluralRules.new("ja", PluralRuleType.Cardinal)
+    let zh: PluralRules = PluralRules.new("zh-CN", PluralRuleType.Cardinal)
+    let ko: PluralRules = PluralRules.new("ko", PluralRuleType.Cardinal)
+    for n in 0i64..15i64 {
+        assert ja.select_i64(n) == PluralCategory.Other
+        assert zh.select_i64(n) == PluralCategory.Other
+        assert ko.select_i64(n) == PluralCategory.Other
+    }
+}
+
+test "cldr ordinal plurals across locales" {
+    let en: PluralRules = PluralRules.new("en-US", PluralRuleType.Ordinal)
+    assert en.select_i64(0i64) == PluralCategory.Other
+    assert en.select_i64(1i64) == PluralCategory.One
+    assert en.select_i64(2i64) == PluralCategory.Two
+    assert en.select_i64(3i64) == PluralCategory.Few
+    assert en.select_i64(4i64) == PluralCategory.Other
+    assert en.select_i64(11i64) == PluralCategory.Other
+    assert en.select_i64(12i64) == PluralCategory.Other
+    assert en.select_i64(13i64) == PluralCategory.Other
+    assert en.select_i64(21i64) == PluralCategory.One
+    assert en.select_i64(22i64) == PluralCategory.Two
+    assert en.select_i64(23i64) == PluralCategory.Few
+    assert en.select_i64(111i64) == PluralCategory.Other
+    assert en.select_i64(123i64) == PluralCategory.Few
+
+    let fr: PluralRules = PluralRules.new("fr", PluralRuleType.Ordinal)
+    assert fr.select_i64(1i64) == PluralCategory.One
+    assert fr.select_i64(2i64) == PluralCategory.Other
+
+    let sv: PluralRules = PluralRules.new("sv", PluralRuleType.Ordinal)
+    assert sv.select_i64(1i64) == PluralCategory.One
+    assert sv.select_i64(2i64) == PluralCategory.One
+    assert sv.select_i64(11i64) == PluralCategory.Other
+    assert sv.select_i64(12i64) == PluralCategory.Other
+    assert sv.select_i64(22i64) == PluralCategory.One
+
+    let it: PluralRules = PluralRules.new("it", PluralRuleType.Ordinal)
+    assert it.select_i64(8i64) == PluralCategory.Many
+    assert it.select_i64(11i64) == PluralCategory.Many
+    assert it.select_i64(800i64) == PluralCategory.Many
+    assert it.select_i64(1i64) == PluralCategory.Other
+
+    let uk: PluralRules = PluralRules.new("uk", PluralRuleType.Ordinal)
+    assert uk.select_i64(3i64) == PluralCategory.Few
+    assert uk.select_i64(23i64) == PluralCategory.Few
+    assert uk.select_i64(13i64) == PluralCategory.Other
+
+    let cy: PluralRules = PluralRules.new("cy", PluralRuleType.Ordinal)
+    assert cy.select_i64(0i64) == PluralCategory.Zero
+    assert cy.select_i64(1i64) == PluralCategory.One
+    assert cy.select_i64(2i64) == PluralCategory.Two
+    assert cy.select_i64(3i64) == PluralCategory.Few
+    assert cy.select_i64(5i64) == PluralCategory.Many
+    assert cy.select_i64(10i64) == PluralCategory.Other
+
+    let pt: PluralRules = PluralRules.new("pt-BR", PluralRuleType.Ordinal)
+    assert pt.select_i64(1i64) == PluralCategory.Other
+    assert pt.select_i64(2i64) == PluralCategory.Other
+}

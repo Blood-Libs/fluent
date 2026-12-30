@@ -1,0 +1,428 @@
+/// Comprehensive `FluentBundle` resolver tests porting key `fluent-bundle` YAML fixtures:
+/// primitives, variables, references, parameterized terms (`macros.yaml`), select expressions,
+/// BiDi isolation (`isolating.yaml`), `NUMBER` & `DATETIME` built-ins, custom functions,
+/// transform & formatter hooks, cycle detection, Billion Laughs (`bomb.yaml`), and
+/// multilingual end-to-end localization.
+namespace fluent
+
+priv fn make_bundle(locale: str, ftl: str, isolating: bool) -> FluentBundle {
+    let b: FluentBundle = FluentBundle.new(locale)
+    b.set_use_isolating(isolating)
+    let _ = b.add_ftl_overriding(ftl)
+    move b
+}
+
+priv fn fmt_msg(b: FluentBundle, id: str, args: Option<FluentArgs>) -> (str, Vec<FluentError>) {
+    let errs: Vec<FluentError> = Vec.new()
+    let val: str = b.format_message(id, args, mut errs) ?? ""
+    (move val, move errs)
+}
+
+priv fn fmt_attr(b: FluentBundle, id: str, attr: str, args: Option<FluentArgs>) -> (str, Vec<FluentError>) {
+    let errs: Vec<FluentError> = Vec.new()
+    let val: str = b.format_attribute(id, attr, args, mut errs) ?? ""
+    (move val, move errs)
+}
+
+test "bundle primitives messages attributes and references" {
+    let ftl: str = "foo = Foo\nbar = { foo }Bar\nplaceable-message = { bar }Baz\nbaz =\n    .attr = { bar }BazAttribute\n-bazTerm = Value\n    .attr = { bar }BazAttribute\nplaceable-attr = { baz.attr }\nselector-attr = { -bazTerm.attr ->\n    [FooBarBazAttribute] FooBarBaz\n   *[other] Other\n}\nnested = { { \"Foo\" } }\n"
+    let b: FluentBundle = make_bundle("en-US", ftl, false)
+
+    assert b.has_message("foo")
+    assert !b.has_message("-bazTerm")
+    assert !b.has_message("bazTerm")
+    assert b.has_term("bazTerm")
+    assert b.format_message("baz", .None, mut Vec.new()).is_none()
+
+    let (v1, e1) = fmt_msg(b, "bar", .None)
+    assert v1 == "FooBar" && e1.is_empty()
+
+    let (v2, e2) = fmt_msg(b, "placeable-message", .None)
+    assert v2 == "FooBarBaz" && e2.is_empty()
+
+    let (v3, e3) = fmt_attr(b, "baz", "attr", .None)
+    assert v3 == "FooBarBazAttribute" && e3.is_empty()
+
+    let (v4, e4) = fmt_msg(b, "placeable-attr", .None)
+    assert v4 == "FooBarBazAttribute" && e4.is_empty()
+
+    let (v5, e5) = fmt_msg(b, "selector-attr", .None)
+    assert v5 == "FooBarBaz" && e5.is_empty()
+
+    let (v6, e6) = fmt_msg(b, "nested", .None)
+    assert v6 == "Foo" && e6.is_empty()
+}
+
+test "bundle missing references and no-value errors" {
+    // Ported from values_ref.yaml and errors.yaml
+    let ftl: str = "key5 =\n    .a = A5\nref-no-val = { key5 }\nref-bad-attr = { key5.c }\nref-missing-msg = { key6 }\nref-missing-term = { -key6 }\nref-missing-term-attr = { -key6.a ->\n   *[a] A\n}\nmissing-vars = {$$one} and {$$two}\n"
+    let b: FluentBundle = make_bundle("en-US", ftl, false)
+
+    let (v1, e1) = fmt_msg(b, "ref-no-val", .None)
+    assert v1 == "{key5}"
+    assert e1.len() == 1u64
+    assert e1[0u64] == FluentError.Resolver(ResolverError.NoValue { id: "key5" })
+
+    let (v2, e2) = fmt_msg(b, "ref-bad-attr", .None)
+    assert v2 == "{key5.c}"
+    assert e2.len() == 1u64
+    assert "${e2[0u64]}" == "Unknown attribute: key5.c"
+
+    let (v3, e3) = fmt_msg(b, "ref-missing-msg", .None)
+    assert v3 == "{key6}"
+    assert e3.len() == 1u64
+    assert "${e3[0u64]}" == "Unknown message: key6"
+
+    let (v4, e4) = fmt_msg(b, "ref-missing-term", .None)
+    assert v4 == "{-key6}"
+    assert e4.len() == 1u64
+    assert "${e4[0u64]}" == "Unknown term: -key6"
+
+    let (v5, e5) = fmt_msg(b, "ref-missing-term-attr", .None)
+    assert v5 == "A"
+    assert e5.len() == 1u64
+    assert "${e5[0u64]}" == "Unknown attribute: -key6.a"
+
+    let (v6, e6) = fmt_msg(b, "missing-vars", .None)
+    assert v6 == "{$$one} and {$$two}"
+    assert e6.len() == 2u64
+    assert "${e6[0u64]}" == "Unknown variable: $$one"
+    assert "${e6[1u64]}" == "Unknown variable: $$two"
+}
+
+test "bundle parameterized terms and strict lexical isolation" {
+    // Ported from fluent-bundle/tests/fixtures/macros.yaml
+    let ftl: str = "-foo = Foo {$$arg}\n-bar = {-foo}\n-qux = {-foo(arg: 1)}\nref-foo = {-foo}\ncall-foo-no-args = {-foo()}\ncall-foo-expected = {-foo(arg: 1)}\ncall-foo-other = {-foo(other: 3)}\nref-bar = {-bar}\nref-qux = {-qux}\ncall-bar-with-arg = {-bar(arg: 2)}\n-ship = Ship\n    .gender = {$$style ->\n       *[traditional] neuter\n        [chicago] feminine\n    }\nref-attr = {-ship.gender ->\n   *[masculine] He\n    [feminine] She\n    [neuter] It\n}\ncall-attr-chicago = {-ship.gender(style: \"chicago\") ->\n   *[masculine] He\n    [feminine] She\n    [neuter] It\n}\n"
+    let b: FluentBundle = make_bundle("en-US", ftl, false)
+
+    let ext: FluentArgs = FluentArgs.new()
+    ext.set_int("arg", 5i64)
+    ext.set_str("style", "chicago")
+
+    // External args MUST NOT leak into terms, and missing term params produce NO errors
+    let (v1, e1) = fmt_msg(b, "ref-foo", .Some(ext.clone()))
+    assert v1 == "Foo {$$arg}" && e1.is_empty()
+
+    let (v2, e2) = fmt_msg(b, "call-foo-no-args", .Some(ext.clone()))
+    assert v2 == "Foo {$$arg}" && e2.is_empty()
+
+    let (v3, e3) = fmt_msg(b, "call-foo-expected", .Some(ext.clone()))
+    assert v3 == "Foo 1" && e3.is_empty()
+
+    let (v4, e4) = fmt_msg(b, "call-foo-other", .Some(ext.clone()))
+    assert v4 == "Foo {$$arg}" && e4.is_empty()
+
+    // Nested term scoping: -bar(arg: 2) does not leak into -foo
+    let (v5, e5) = fmt_msg(b, "call-bar-with-arg", .Some(ext.clone()))
+    assert v5 == "Foo {$$arg}" && e5.is_empty()
+
+    let (v6, e6) = fmt_msg(b, "ref-qux", .Some(ext.clone()))
+    assert v6 == "Foo 1" && e6.is_empty()
+
+    // Parameterized term attribute selector
+    let (v7, e7) = fmt_msg(b, "ref-attr", .Some(ext.clone()))
+    assert v7 == "It" && e7.is_empty()
+
+    let (v8, e8) = fmt_msg(b, "call-attr-chicago", .None)
+    assert v8 == "She" && e8.is_empty()
+}
+
+test "bundle bidi isolation defaults and toggle" {
+    // Ported from fluent-bundle/tests/fixtures/isolating.yaml
+    let ftl: str = "-brand = Amaya\nsingle-term = { -brand }\nsingle-var = { $$arg }\nvar-msg = { $$arg } Baz\nrs-bar = Foo { $$foo } { \"Bar\" } baz\nrs-baz = Foo { $$foo } { -brand } baz\n"
+    let b: FluentBundle = make_bundle("en-US", ftl, true)
+    assert b.use_isolating
+
+    let args: FluentArgs = FluentArgs.new()
+    args.set_str("arg", "Arg")
+    args.set_str("foo", "Test")
+
+    // Single-element pattern skips isolation
+    let (s1, _) = fmt_msg(b, "single-term", .None)
+    assert s1 == "Amaya"
+    let (s2, _) = fmt_msg(b, "single-var", .Some(args.clone()))
+    assert s2 == "Arg"
+
+    // Multi-element pattern isolates variables, skips string literals and terms
+    let (s3, _) = fmt_msg(b, "var-msg", .Some(args.clone()))
+    assert s3 == "\u{2068}Arg\u{2069} Baz"
+    let (s4, _) = fmt_msg(b, "rs-bar", .Some(args.clone()))
+    assert s4 == "Foo \u{2068}Test\u{2069} Bar baz"
+    let (s5, _) = fmt_msg(b, "rs-baz", .Some(args.clone()))
+    assert s5 == "Foo \u{2068}Test\u{2069} Amaya baz"
+
+    // Toggle off
+    b.set_use_isolating(false)
+    let (s6, _) = fmt_msg(b, "var-msg", .Some(args.clone()))
+    assert s6 == "Arg Baz"
+}
+
+test "bundle builtin NUMBER cardinal ordinal fractions grouping and styles" {
+    // Ported from fluent-bundle/tests/builtins.rs + NUMBER option coverage
+    let ftl: str = "count = { NUMBER($$num, type: \"cardinal\") ->\n   *[other] A\n    [one] B\n}\norder = { NUMBER($$num, type: \"ordinal\") ->\n   *[other] {$$num}th\n    [one] {$$num}st\n    [two] {$$num}nd\n    [few] {$$num}rd\n}\nfixed = { NUMBER($$val, minimumFractionDigits: 2, maximumFractionDigits: 2) }\ngrouped = { NUMBER($$big, minimumFractionDigits: 2, useGrouping: \"true\") }\nungrouped = { NUMBER($$big, useGrouping: \"false\") }\npadded = { NUMBER($$small, minimumIntegerDigits: 4) }\npct = { NUMBER($$ratio, style: \"percent\", maximumFractionDigits: 1) }\nusd = { NUMBER($$price, style: \"currency\", currency: \"USD\", minimumFractionDigits: 2, useGrouping: \"true\") }\nbrl = { NUMBER($$price, style: \"currency\", currency: \"BRL\", minimumFractionDigits: 2) }\nfrac-plural = { NUMBER($$num, minimumFractionDigits: 1) ->\n    [one] singular\n   *[other] plural\n}\n"
+    let b: FluentBundle = make_bundle("en-US", ftl, true)
+
+    let nums: [i64; 6] = [0i64, 1i64, 2i64, 12i64, 15i64, 123i64]
+    let want_c: [str; 6] = ["A", "B", "A", "A", "A", "A"]
+    let want_o: [str; 6] = [
+        "\u{2068}0\u{2069}th",
+        "\u{2068}1\u{2069}st",
+        "\u{2068}2\u{2069}nd",
+        "\u{2068}12\u{2069}th",
+        "\u{2068}15\u{2069}th",
+        "\u{2068}123\u{2069}rd",
+    ]
+    for i in 0u64..6u64 {
+        let a: FluentArgs = FluentArgs.new()
+        a.set_int("num", nums[i])
+        let (vc, ec) = fmt_msg(b, "count", .Some(a.clone()))
+        assert ec.is_empty() && vc == want_c[i]
+        let (vo, eo) = fmt_msg(b, "order", .Some(a))
+        assert eo.is_empty() && vo == want_o[i]
+    }
+
+    b.set_use_isolating(false)
+    let fa: FluentArgs = FluentArgs.new()
+    fa.set_float("val", 3.1)
+    fa.set_float("big", 1234567.8)
+    fa.set_int("small", 42i64)
+    fa.set_float("ratio", 0.256)
+    fa.set_float("price", 1299.5)
+    fa.set_int("num", 1i64)
+
+    let (v_fix, _) = fmt_msg(b, "fixed", .Some(fa.clone()))
+    assert v_fix == "3.10"
+    let (v_grp, _) = fmt_msg(b, "grouped", .Some(fa.clone()))
+    assert v_grp == "1,234,567.80"
+    let (v_ungrp, _) = fmt_msg(b, "ungrouped", .Some(fa.clone()))
+    assert v_ungrp == "1234567.8"
+    let (v_pad, _) = fmt_msg(b, "padded", .Some(fa.clone()))
+    assert v_pad == "0042"
+    let (v_pct, _) = fmt_msg(b, "pct", .Some(fa.clone()))
+    assert v_pct == "25.6%"
+    let (v_usd, _) = fmt_msg(b, "usd", .Some(fa.clone()))
+    assert v_usd == "$$1,299.50"
+    let (v_brl, _) = fmt_msg(b, "brl", .Some(fa.clone()))
+    assert v_brl == "R$$1299.50"
+    // 1 formatted with minimumFractionDigits: 1 has v = 1 -> English "other" ("plural")!
+    let (v_fp, _) = fmt_msg(b, "frac-plural", .Some(fa))
+    assert v_fp == "plural"
+}
+
+test "bundle builtin DATETIME across locales and epoch timestamps" {
+    let ftl: str = "med = { DATETIME($$d) }\nfull = { DATETIME($$d, dateStyle: \"full\") }\nshort = { DATETIME($$d, dateStyle: \"short\") }\nwith-time = { DATETIME($$d, dateStyle: \"medium\", timeStyle: \"short\", hour12: \"false\") }\nepoch = { DATETIME($$ts, dateStyle: \"long\", timeStyle: \"medium\", hour12: \"false\") }\n"
+    let args: FluentArgs = FluentArgs.new()
+    args.set_str("d", "2026-12-30T14:05:09Z")
+    args.set_int("ts", 0i64) // 1970-01-01 00:00:00 UTC
+
+    let en: FluentBundle = make_bundle("en-US", ftl, false)
+    assert fmt_msg(en, "med", .Some(args.clone())).0 == "Dec 30, 2026"
+    assert fmt_msg(en, "full", .Some(args.clone())).0 == "Wednesday, December 30, 2026"
+    assert fmt_msg(en, "short", .Some(args.clone())).0 == "12/30/26"
+    assert fmt_msg(en, "with-time", .Some(args.clone())).0 == "Dec 30, 2026, 14:05"
+    assert fmt_msg(en, "epoch", .Some(args.clone())).0 == "January 1, 1970, 00:00:00"
+
+    let pt: FluentBundle = make_bundle("pt-BR", ftl, false)
+    assert fmt_msg(pt, "med", .Some(args.clone())).0 == "30 de dez. de 2026"
+    assert fmt_msg(pt, "full", .Some(args.clone())).0 == "quarta-feira, 30 de dezembro de 2026"
+    assert fmt_msg(pt, "short", .Some(args.clone())).0 == "30/12/2026"
+
+    let ja: FluentBundle = make_bundle("ja", ftl, false)
+    assert fmt_msg(ja, "med", .Some(args)).0 == "2026年12月30日"
+}
+
+priv fn fn_identity(pos: Vec<FluentValue>, _named: FluentArgs) -> FluentValue {
+    if pos.is_empty() {
+        FluentValue.Error
+    } else {
+        pos[0u64].clone()
+    }
+}
+
+priv fn fn_strlen(pos: Vec<FluentValue>, _named: FluentArgs) -> FluentValue {
+    if pos.len() == 1u64 {
+        if pos[0u64] is .Str(s) {
+            return FluentValue.Int(s.len().to_i64())
+        }
+    }
+    FluentValue.Error
+}
+
+priv fn transform_upper_a(s: str) -> str {
+    s.replace("a", "A")
+}
+
+priv fn custom_num_fmt(v: FluentValue) -> Option<str> {
+    match v {
+        .Int(n) => .Some("#$n"),
+        _ => .None,
+    }
+}
+
+test "bundle custom functions transform and formatter hooks" {
+    let ftl: str = "miss = { MISSING(\"x\") }\nid-empty = { IDENTITY() }\nid-val = { IDENTITY($$v) }\nlen = { STRLEN(\"hello\") }\nfoo = Faa\nbar = Bar {\"Baz\"}\narg = Faa {$$v}\nnum = Count: {$$n}\n"
+    let b: FluentBundle = make_bundle("en-US", ftl, false)
+    b.register_function("IDENTITY", fn_identity)
+    b.add_function("STRLEN", fn_strlen)?
+
+    // Duplicate add_function fails with Overriding
+    let dup_err: bool = try {
+        b.add_function("STRLEN", fn_strlen)?
+        false
+    } catch {
+        FluentError.Overriding { kind: .Function, id } => id == "STRLEN",
+        FluentError.Overriding { .. } | FluentError.Resolver(_) | FluentError.Parser(_) => false,
+    }
+    assert dup_err
+
+    let a: FluentArgs = FluentArgs.new()
+    a.set_str("v", "aaa")
+    a.set_int("n", 7i64)
+
+    let (vm, em) = fmt_msg(b, "miss", .None)
+    assert vm == "{MISSING()}" && em.len() == 1u64
+    assert "${em[0u64]}" == "Unknown function: MISSING()"
+
+    assert fmt_msg(b, "id-empty", .None).0 == "IDENTITY()"
+    assert fmt_msg(b, "id-val", .Some(a.clone())).0 == "aaa"
+    assert fmt_msg(b, "len", .None).0 == "5"
+
+    // Transform applies ONLY to TextElements, never StringLiterals or Variables (transform.yaml)
+    b.set_transform(.Some(TextTransform.new(transform_upper_a)))
+    assert fmt_msg(b, "foo", .None).0 == "FAA"
+    assert fmt_msg(b, "bar", .None).0 == "BAr Baz"
+    assert fmt_msg(b, "arg", .Some(a.clone())).0 == "FAA aaa"
+
+    // Custom ValueFormatter hook
+    b.set_transform(.None)
+    b.set_formatter(.Some(ValueFormatter.new(custom_num_fmt)))
+    assert fmt_msg(b, "num", .Some(a)).0 == "Count: #7"
+}
+
+test "bundle cycle detection and billion laughs protection" {
+    // Direct & mutual cycles (patterns.yaml)
+    let cyc_ftl: str = "self = { self }\na = { b }\nb = { a }\nsel = { $$k ->\n   *[x] { sel }\n    [y] Safe\n}\n"
+    let cb: FluentBundle = make_bundle("en-US", cyc_ftl, false)
+
+    let (v1, e1) = fmt_msg(cb, "self", .None)
+    assert v1 == "{self}"
+    assert e1.len() == 1u64 && e1[0u64] == FluentError.Resolver(ResolverError.Cyclic)
+
+    let (v2, e2) = fmt_msg(cb, "a", .None)
+    assert v2 == "{a}"
+    assert e2.len() == 1u64 && e2[0u64] == FluentError.Resolver(ResolverError.Cyclic)
+
+    let ax: FluentArgs = FluentArgs.new()
+    ax.set_str("k", "x")
+    let (v3, e3) = fmt_msg(cb, "sel", .Some(ax))
+    assert v3 == "{sel}"
+    assert e3.len() == 1u64 && e3[0u64] == FluentError.Resolver(ResolverError.Cyclic)
+
+    let ay: FluentArgs = FluentArgs.new()
+    ay.set_str("k", "y")
+    let (v4, e4) = fmt_msg(cb, "sel", .Some(ay))
+    assert v4 == "Safe" && e4.is_empty()
+
+    // Exact Billion Laughs bomb.yaml (MAX_PLACEABLES = 100)
+    let bomb_ftl: str = "lol0 = LOL\nlol1 = {lol0} {lol0} {lol0} {lol0} {lol0} {lol0} {lol0} {lol0} {lol0} {lol0}\nlol2 = {lol1} {lol1} {lol1} {lol1} {lol1} {lol1} {lol1} {lol1} {lol1} {lol1}\nlol3 = {lol2} {lol2} {lol2} {lol2} {lol2} {lol2} {lol2} {lol2} {lol2} {lol2}\nlol4 = {lol3} {lol3} {lol3} {lol3} {lol3} {lol3} {lol3} {lol3} {lol3} {lol3}\nlol5 = {lol4} {lol4} {lol4} {lol4} {lol4} {lol4} {lol4} {lol4} {lol4} {lol4}\nlol6 = {lol5} {lol5} {lol5} {lol5} {lol5} {lol5} {lol5} {lol5} {lol5} {lol5}\nlol7 = {lol6} {lol6} {lol6} {lol6} {lol6} {lol6} {lol6} {lol6} {lol6} {lol6}\nlol8 = {lol7} {lol7} {lol7} {lol7} {lol7} {lol7} {lol7} {lol7} {lol7} {lol7}\nlol9 = {lol8} {lol8} {lol8} {lol8} {lol8} {lol8} {lol8} {lol8} {lol8} {lol8}\nlolz = {lol9}\n"
+    let bb: FluentBundle = make_bundle("en-US", bomb_ftl, false)
+    let (vb, eb) = fmt_msg(bb, "lolz", .None)
+    assert eb.len() == 1u64
+    assert eb[0u64] == FluentError.Resolver(ResolverError.TooManyPlaceables)
+
+    let expected: std.text.Builder = std.text.Builder.with_capacity(420u64)
+    for _ in 0u64..83u64 {
+        expected.push_str("LOL ")
+    }
+    expected.push_str("{lol1}{lol2}{lol3}{lol4}{lol5}{lol6}{lol7}{lol8}{lol9}")
+    assert vb == expected.finish()
+}
+
+test "bundle resource overriding and multilingual end to end" {
+    let b: FluentBundle = FluentBundle.new("en-US")
+    b.add_resource(parse("key = First\n")?)?
+    let r2: Resource = parse("key = Second\nother = Added\n")?
+    let had_override: bool = try {
+        b.add_resource(move r2)?
+        false
+    } catch {
+        BundleErrors { errors } => {
+            errors.len() == 1u64 && errors[0u64] == FluentError.Overriding {
+                kind: EntryKind.Message,
+                id: "key",
+            }
+        }
+    }
+    assert had_override
+    assert fmt_msg(b, "key", .None).0 == "First"
+    assert fmt_msg(b, "other", .None).0 == "Added"
+
+    b.add_resource_overriding(parse("key = Overridden\n")?)
+    assert fmt_msg(b, "key", .None).0 == "Overridden"
+
+    // Multilingual plural message resolution (pt-BR, ru, ar)
+    let ru_ftl: str = "files = { $$n ->\n    [one] { $$n } файл\n    [few] { $$n } файла\n   *[many] { $$n } файлов\n}\n"
+    let ru: FluentBundle = make_bundle("ru", ru_ftl, false)
+    let a1: FluentArgs = FluentArgs.new()
+    a1.set_int("n", 21i64)
+    assert fmt_msg(ru, "files", .Some(a1)).0 == "21 файл"
+    let a2: FluentArgs = FluentArgs.new()
+    a2.set_int("n", 22i64)
+    assert fmt_msg(ru, "files", .Some(a2)).0 == "22 файла"
+    let a3: FluentArgs = FluentArgs.new()
+    a3.set_int("n", 11i64)
+    assert fmt_msg(ru, "files", .Some(a3)).0 == "11 файлов"
+
+    let ar_ftl: str = "msgs = { $$n ->\n    [zero] لا رسائل\n    [one] رسالة واحدة\n    [two] رسالتان\n    [few] { $$n } رسائل\n    [many] { $$n } رسالة\n   *[other] { $$n } رسالة\n}\n"
+    let ar: FluentBundle = make_bundle("ar", ar_ftl, false)
+    let ar0: FluentArgs = FluentArgs.new()
+    ar0.set_int("n", 0i64)
+    assert fmt_msg(ar, "msgs", .Some(ar0)).0 == "لا رسائل"
+    let ar2: FluentArgs = FluentArgs.new()
+    ar2.set_int("n", 2i64)
+    assert fmt_msg(ar, "msgs", .Some(ar2)).0 == "رسالتان"
+    let ar5: FluentArgs = FluentArgs.new()
+    ar5.set_int("n", 5i64)
+    assert fmt_msg(ar, "msgs", .Some(ar5)).0 == "5 رسائل"
+
+    // bundle_from_ftl convenience helper
+    let (pt_b, pt_errs) = bundle_from_ftl("pt-BR", "itens = { $$n ->\n    [one] { $$n } item\n   *[other] { $$n } itens\n}\n")
+    assert pt_errs.is_empty()
+    pt_b.set_use_isolating(false)
+    let p0: FluentArgs = FluentArgs.new()
+    p0.set_int("n", 0i64)
+    assert fmt_msg(pt_b, "itens", .Some(p0)).0 == "0 item"
+    let p2: FluentArgs = FluentArgs.new()
+    p2.set_int("n", 2i64)
+    assert fmt_msg(pt_b, "itens", .Some(p2)).0 == "2 itens"
+}
+
+test "bundle format_pattern write_pattern FluentResource and DATETIME fields" {
+    let fr: FluentResource = FluentResource.try_new("greet = Hello, { $$name }!\n")?
+    let b: FluentBundle = FluentBundle.new_with_locales(["en-GB", "en-US"])
+    b.set_use_isolating(false)
+    b.add_resource(move fr.resource)?
+
+    let .Some(msg) = b.get_message("greet") else { assert false; return }
+    let .Some(pat) = msg.value else { assert false; return }
+
+    let args: FluentArgs = FluentArgs.new()
+    args.set_str("name", "Blood")
+    let errs: Vec<FluentError> = Vec.new()
+    assert b.format_pattern(pat, .Some(args.clone()), mut errs) == "Hello, Blood!"
+    assert errs.is_empty()
+
+    let out: std.text.Builder = std.text.Builder.new()
+    b.write_pattern(mut out, pat, .Some(args), mut errs)
+    assert out.finish() == "Hello, Blood!"
+    assert errs.is_empty()
+
+    // Explicit DATETIME component fields + pre-1970 Unix timestamp
+    let dt_ftl: str = "fields = { DATETIME($$d, weekday: \"short\", month: \"long\", day: \"2-digit\", year: \"numeric\", hour: \"2-digit\", minute: \"2-digit\", second: \"2-digit\") }\npre70 = { DATETIME($$ts, dateStyle: \"short\") }\n"
+    let db: FluentBundle = make_bundle("en-US", dt_ftl, false)
+    let da: FluentArgs = FluentArgs.new()
+    da.set_str("d", "2026-07-04T09:08:07Z")
+    da.set_int("ts", -86400i64) // 1969-12-31
+    assert fmt_msg(db, "fields", .Some(da.clone())).0 == "Sat, July 04, 2026, 09:08:07"
+    assert fmt_msg(db, "pre70", .Some(da)).0 == "12/31/69"
+}

@@ -1,0 +1,288 @@
+/// Parser and Unicode escape unit tests porting key `fluent-syntax` FTL 1.0 fixtures:
+/// messages, terms, comments, attributes, multiline common-indent stripping, leading dots,
+/// CRLF/CR handling, string escapes, numbers, call arguments, select expressions,
+/// Junk error recovery, and anti-DoS nesting depth bounds.
+namespace fluent
+
+priv fn msg_text(entry: Entry) -> str {
+    match entry {
+        .Message(m) => match m.value {
+            .Some(pat) => match pat.elements[0u64] {
+                .TextElement { value } => value.clone(),
+                _ => "",
+            },
+            .None => "",
+        },
+        _ => "",
+    }
+}
+
+test "parse empty and simple messages" {
+    let empty: Resource = parse("")?
+    assert empty.body.is_empty()
+
+    let ws_only: Resource = parse("   \n\n  \r\n")?
+    assert ws_only.body.is_empty()
+
+    let res: Resource = parse("hello-world = Hello, World!\nwelcome = Welcome, { $$userName }.\n")?
+    assert res.body.len() == 2u64
+    assert msg_text(res.body[0u64]) == "Hello, World!"
+
+    match res.body[1u64] {
+        .Message(m) => {
+            assert m.id.name == "welcome"
+            let .Some(pat) = m.value else { assert false; return }
+            assert pat.elements.len() == 3u64
+            assert pat.elements[0u64] == PatternElement.TextElement { value: "Welcome, " }
+            assert pat.elements[1u64] == PatternElement.Placeable {
+                expression: Expression.Inline(InlineExpression.VariableReference {
+                    id: Identifier.new("userName"),
+                }),
+            }
+            assert pat.elements[2u64] == PatternElement.TextElement { value: "." }
+        }
+        _ => assert false,
+    }
+}
+
+test "parse comments levels and attachment rules" {
+    // Ported from fluent-syntax/tests/fixtures/comments.ftl
+    let src: str = "# Standalone Comment\n\n# Message Comment\nfoo = Foo\n\n# Term Comment\n# with a blank last line.\n#\n-term = Term\n\n# Another standalone\n# \n#      with indent\n## Group Comment\n### Resource Comment\n\n# Errors\n#error\n##error\n###error\n"
+    let pr: ParseResult = parse_with_errors(src)
+    assert pr.errors.len() == 3u64
+    assert pr.resource.body.len() == 10u64
+
+    assert pr.resource.body[0u64] == Entry.Comment(Comment { content: ["Standalone Comment"] })
+    match pr.resource.body[1u64] {
+        .Message(m) => {
+            assert m.id.name == "foo"
+            assert m.comment == .Some(Comment { content: ["Message Comment"] })
+        }
+        _ => assert false,
+    }
+    match pr.resource.body[2u64] {
+        .Term(t) => {
+            assert t.id.name == "term"
+            assert t.comment == .Some(Comment {
+                content: ["Term Comment", "with a blank last line.", ""],
+            })
+        }
+        _ => assert false,
+    }
+    assert pr.resource.body[3u64] == Entry.Comment(Comment {
+        content: ["Another standalone", "", "     with indent"],
+    })
+    assert pr.resource.body[4u64] == Entry.GroupComment(Comment { content: ["Group Comment"] })
+    assert pr.resource.body[5u64] == Entry.ResourceComment(Comment { content: ["Resource Comment"] })
+    assert pr.resource.body[6u64] == Entry.Comment(Comment { content: ["Errors"] })
+    assert pr.resource.body[7u64] is .Junk { content: "#error\n", .. }
+    assert pr.resource.body[8u64] is .Junk { content: "##error\n", .. }
+    assert pr.resource.body[9u64] is .Junk { content: "###error\n", .. }
+
+    // EOF comment without trailing newline (eof_comment.ftl)
+    let eof_c: Resource = parse("### Resource note\n\n# No EOL")?
+    assert eof_c.body.len() == 2u64
+    assert eof_c.body[0u64] == Entry.ResourceComment(Comment { content: ["Resource note"] })
+    assert eof_c.body[1u64] == Entry.Comment(Comment { content: ["No EOL"] })
+}
+
+test "parse multiline values and common indent stripping" {
+    // Ported from fluent-syntax/tests/fixtures/multiline_values.ftl (key01..key13)
+    let src: str = "key01 = A multiline value\n    continued on the next line\n\n    and also down here.\n\nkey02 =\n    A multiline value starting\n    on a new line.\n\nkey03 =\n    .attr = A multiline attribute value\n        continued on the next line\n\n        and also down here.\n\nkey05 =\n\n A multiline value with non-standard\n\n     indentation.\n\nkey06 =\n    A multiline value with {\"placeables\"}\n    {\"at\"} the beginning and the end\n    {\"of lines\"}{\".\"}\n\nkey08 =     Leading and trailing whitespace.     \n\nkey09 = zero\n     three\n    two\n   one\n  zero\n\nkey10 =\n      two\n    zero\n        four\n\nkey12 =\n{\".\"}\n    four\n\nkey13 =\n    four\n{\".\"}\n"
+    let res: Resource = parse(src)?
+    assert res.body.len() == 10u64
+
+    assert msg_text(res.body[0u64]) == "A multiline value\ncontinued on the next line\n\nand also down here."
+    assert msg_text(res.body[1u64]) == "A multiline value starting\non a new line."
+
+    match res.body[2u64] {
+        .Message(m) => {
+            assert m.value.is_none()
+            assert m.attributes.len() == 1u64
+            assert m.attributes[0u64].id.name == "attr"
+            assert m.attributes[0u64].value.elements[0u64] == PatternElement.TextElement {
+                value: "A multiline attribute value\ncontinued on the next line\n\nand also down here.",
+            }
+        }
+        _ => assert false,
+    }
+
+    assert msg_text(res.body[3u64]) == "A multiline value with non-standard\n\n    indentation."
+
+    match res.body[4u64] {
+        .Message(m) => {
+            let .Some(pat) = m.value else { assert false; return }
+            assert pat.elements.len() == 7u64
+            assert pat.elements[0u64] == PatternElement.TextElement { value: "A multiline value with " }
+            assert pat.elements[2u64] == PatternElement.TextElement { value: "\n" }
+            assert pat.elements[4u64] == PatternElement.TextElement { value: " the beginning and the end\n" }
+        }
+        _ => assert false,
+    }
+
+    assert msg_text(res.body[5u64]) == "Leading and trailing whitespace."
+    assert msg_text(res.body[6u64]) == "zero\n   three\n  two\n one\nzero"
+    assert msg_text(res.body[7u64]) == "  two\nzero\n    four"
+
+    // key12: placeable at column 0 forces common_indent = 0
+    match res.body[8u64] {
+        .Message(m) => {
+            let .Some(pat) = m.value else { assert false; return }
+            assert pat.elements.len() == 2u64
+            assert pat.elements[1u64] == PatternElement.TextElement { value: "\n    four" }
+        }
+        _ => assert false,
+    }
+
+    // key13: trailing placeable at column 0 forces common_indent = 0
+    match res.body[9u64] {
+        .Message(m) => {
+            let .Some(pat) = m.value else { assert false; return }
+            assert pat.elements.len() == 2u64
+            assert pat.elements[0u64] == PatternElement.TextElement { value: "    four\n" }
+        }
+        _ => assert false,
+    }
+}
+
+test "parse blank whitespace lines and crlf normalization" {
+    // Ported from whitespace_in_value.ftl
+    let ws_src: str = "# Caution, lines 6 and 7 contain white-space-only lines\nkey =\n  first line\n\n\n  \n  \n\n\n  last line"
+    let ws_res: Resource = parse(ws_src)?
+    assert ws_res.body.len() == 1u64
+    assert msg_text(ws_res.body[0u64]) == "first line\n\n\n\n\n\n\nlast line"
+
+    // Ported from crlf.ftl
+    let crlf_src: str = "\r\n# Term Comment\r\n# with a blank last line.\r\n#\r\nkey01 = Value 01\r\nkey02 =\r\n\r\n    Value 02\r\n    Continued\r\n\r\n    .title = Title\r\n\r\n# ERROR Unclosed StringLiteral\r\nerr03 = { \"str\r\n\r\n# ERROR Missing newline after ->.\r\nerr04 = { $$sel -> }\r\n"
+    let pr: ParseResult = parse_with_errors(crlf_src)
+    assert pr.errors.len() == 2u64
+    assert pr.resource.body.len() == 6u64
+    assert msg_text(pr.resource.body[0u64]) == "Value 01"
+    assert msg_text(pr.resource.body[1u64]) == "Value 02\nContinued"
+    match pr.resource.body[1u64] {
+        .Message(m) => {
+            assert m.attributes.len() == 1u64
+            assert m.attributes[0u64].id.name == "title"
+        }
+        _ => assert false,
+    }
+    assert pr.resource.body[3u64] is .Junk { .. }
+    assert pr.resource.body[5u64] is .Junk { .. }
+}
+
+test "parse leading dots and attributes edge cases" {
+    // Ported from leading_dots.ftl
+    let src: str = "key01 = .Value\nkey02 = {\"\\u2026\"}Value\nkey06 = .Value\n    {\".\"}Continued\nkey10 =\n    .Value = which is an attribute\n    Continued\nkey15 =\n    { 1 ->\n        [one] .Value\n       *[other]\n            {\".\"}Value\n    }\nkey18 =\n.Value\n"
+    let pr: ParseResult = parse_with_errors(src)
+    assert pr.errors.len() == 1u64
+    assert msg_text(pr.resource.body[0u64]) == ".Value"
+    match pr.resource.body[3u64] {
+        .Message(m) => {
+            assert m.id.name == "key10"
+            assert m.value.is_none()
+            assert m.attributes.len() == 1u64
+            assert m.attributes[0u64].value.elements[0u64] == PatternElement.TextElement {
+                value: "which is an attribute\nContinued",
+            }
+        }
+        _ => assert false,
+    }
+    assert pr.resource.body[5u64] is .Junk { .. }
+}
+
+test "parse escapes and unicode unescaper" {
+    assert unescape_unicode("foo") == "foo"
+    assert unescape_unicode("foo \\\\") == "foo \\"
+    assert unescape_unicode("foo \\\"") == "foo \""
+    assert unescape_unicode("foo \\\\ faa \\\\ fii") == "foo \\ faa \\ fii"
+    assert unescape_unicode("foo \\\\\\\" faa \\\"\\\\ fii") == "foo \\\" faa \"\\ fii"
+    assert unescape_unicode("\\u0041\\u004F") == "AO"
+    assert unescape_unicode("Foo \\u5bd2 Bar") == "Foo 寒 Bar"
+    assert unescape_unicode("Foo \\U01F68A Bar") == "Foo 🚊 Bar"
+    assert unescape_unicode("\\uA") == "\u{FFFD}"
+    assert unescape_unicode("\\uA0Pl") == "\u{FFFD}"
+    assert unescape_unicode("\\d Foo") == "\u{FFFD} Foo"
+    // Surrogate codepoint and out-of-range codepoint become U+FFFD
+    assert unescape_unicode("\\uD800") == "\u{FFFD}"
+    assert unescape_unicode("\\U110000") == "\u{FFFD}"
+
+    // Parser validation on escaped_characters.ftl
+    let ok_src: str = "q = {\"\\\"\"}\nbs = {\"\\\\\"}\nu4 = {\"\\u004100\"}\nu6 = {\"\\U01F60200\"}\n"
+    let res: Resource = parse(ok_src)?
+    assert res.body.len() == 4u64
+
+    // Invalid escapes produce Junk without trapping (including multi-byte UTF-8 right after \u)
+    let bad_src: str = "e1 = {\"\\x\"}\ne2 = {\"\\u41\"}\ne3 = {\"\\U1F602\"}\ne4 = {\"\\u😀\"}\ne5 = {\"\\😀\"}\nvalid = OK\n"
+    let pr: ParseResult = parse_with_errors(bad_src)
+    assert pr.errors.len() == 5u64
+    assert pr.resource.body.len() == 6u64
+    assert msg_text(pr.resource.body[5u64]) == "OK"
+}
+
+test "parse numbers call expressions and validation errors" {
+    let valid: Resource = parse("n0 = {0}\nn1 = {-01.0300}\nf1 = {FUN_1(1, \"a\", msg, x: -5, y: \"Y\",)}\n")?
+    assert valid.body.len() == 3u64
+
+    // Invalid numbers & function calls become Junk
+    let bad: str = "e1 = {1.}\ne2 = {.02}\ne3 = {1.02.03}\ne4 = {- 1}\ne5 = {fun()}\ne6 = {FUN(1, x: 1, \"a\")}\ne7 = {FUN(x: 1, x: 2)}\ne8 = {FUN(1,,)}\ne9 = {FUN(,)}\ne10 = {FUN(1 2)}\nok = fine\n"
+    let pr: ParseResult = parse_with_errors(bad)
+    assert pr.errors.len() == 10u64
+    assert pr.errors[4u64].kind == ParseErrorKind.ForbiddenCallee
+    assert pr.errors[5u64].kind == ParseErrorKind.PositionalArgumentFollowsNamed
+    assert pr.errors[6u64].kind == ParseErrorKind.DuplicatedNamedArgument { name: "x" }
+    assert msg_text(pr.resource.body[10u64]) == "fine"
+}
+
+test "parse select expressions selector restrictions and junk recovery" {
+    let ok: Resource = parse("s = { $$n ->\n    [0] Zero\n    [one] One\n   *[other] Many\n}\nt = { -brand.case(style: \"nom\") ->\n   *[default] Brand\n}\n")?
+    assert ok.body.len() == 2u64
+
+    // Invalid selectors and variants
+    let bad: str = "b1 = { msg ->\n   *[a] A\n}\nb2 = { msg.attr ->\n   *[a] A\n}\nb3 = { -term ->\n   *[a] A\n}\nb4 = { -term.attr }\nb5 = { $$x ->\n    [a] A\n}\nb6 = { $$x ->\n   *[a] A\n   *[b] B\n}\nb7 = { { 1 } ->\n   *[a] A\n}\nok = recovered\n"
+    let pr: ParseResult = parse_with_errors(bad)
+    assert pr.errors.len() == 7u64
+    assert pr.errors[0u64].kind == ParseErrorKind.MessageReferenceAsSelector
+    assert pr.errors[1u64].kind == ParseErrorKind.MessageAttributeAsSelector
+    assert pr.errors[2u64].kind == ParseErrorKind.TermReferenceAsSelector
+    assert pr.errors[3u64].kind == ParseErrorKind.TermAttributeAsPlaceable
+    assert pr.errors[4u64].kind == ParseErrorKind.MissingDefaultVariant
+    assert pr.errors[5u64].kind == ParseErrorKind.MultipleDefaultVariants
+    assert pr.errors[6u64].kind == ParseErrorKind.ExpectedSimpleExpressionAsSelector
+    assert msg_text(pr.resource.body[7u64]) == "recovered"
+
+    // Junk recovery from junk.ftl (UTF-8 invalid identifiers + comment boundaries)
+    let junk_src: str = "err01 = {1x}\nerr02 = {2x}\n\n# A single Junk.\nerr03 = {1x\n2\n\n# A single Junk.\ną=Invalid identifier\nć=Another one\n\n# The COMMENT ends this junk.\nerr04 = {\n# COMMENT\n}\n"
+    let jr: ParseResult = parse_with_errors(junk_src)
+    assert jr.errors.len() == 6u64
+    // parse_runtime skips comments while still recovering messages
+    let rt: ParseResult = parse_runtime("# ignored\nhello = World\nerr = { 1x }\nnext = OK\n")
+    assert rt.errors.len() == 1u64
+    assert rt.resource.body.len() == 3u64
+    assert msg_text(rt.resource.body[0u64]) == "World"
+    assert rt.resource.body[1u64] is .Junk { .. }
+    assert msg_text(rt.resource.body[2u64]) == "OK"
+
+    // Unclosed `{` recovers at following comment line in parse_runtime too
+    let rt2: ParseResult = parse_runtime("bad = {\n# separator comment\ngood = Yay\n")
+    assert rt2.errors.len() == 1u64
+    assert rt2.resource.body.len() == 2u64
+    assert msg_text(rt2.resource.body[1u64]) == "Yay"
+}
+
+test "parser rejects excessive placeable nesting without stack overflow" {
+    let deep: std.text.Builder = std.text.Builder.with_capacity(400u64)
+    deep.push_str("deep = ")
+    for _ in 0u64..140u64 {
+        deep.push_byte('{')
+    }
+    deep.push_byte('1')
+    for _ in 0u64..140u64 {
+        deep.push_byte('}')
+    }
+    deep.push_str("\nafter = still-parsed\n")
+    let pr: ParseResult = parse_with_errors(deep.finish())
+    assert pr.errors.len() == 1u64
+    assert pr.errors[0u64].kind == ParseErrorKind.MaxNestingDepthExceeded
+    assert pr.resource.body.len() == 2u64
+    assert msg_text(pr.resource.body[1u64]) == "still-parsed"
+}

@@ -1,0 +1,117 @@
+/// Canonical FTL serializer tests: normalized fixture parity, AST mutations,
+/// `with_junk` toggling, multiline & CRLF roundtrip, and strict idempotence.
+namespace fluent
+
+test "serialize normalized messages attributes comments calls and selects" {
+    let cases: Vec<str> = [
+        "simple = simple\nmultiline =\n    multi\n    line\n",
+        "attribute =\n    .attr = attribute\nmultiline-attribute =\n    .attr =\n        multiline\n        attribute\ntwo-attributes =\n    .attr-a = attribute A\n    .attr-b = attribute B\nvalue-and-attributes = value\n    .attr-a = attribute A\n    .attr-b = attribute B\nmultiline-value-and_attributes =\n    value A\n    value B\n    .attr-a = attribute A\n    .attr-b = attribute B\n",
+        "# standalone comment\n\n\n### multiline\n### resource comment\n\n\n## multiline\n## group comment\n\n# multiline\n# message comment\nfoo = bar\n",
+        "call-expression = { FOO() }\ncall-expression-with-string-expression = { FOO(\"bar\") }\ncall-expression-with-number-expression = { FOO(1) }\ncall-expression-with-message-reference = { FOO(bar) }\ncall-expression-with-external-argument = { FOO($$bar) }\ncall-expression-with-number-named-argument = { FOO(bar: 1) }\ncall-expression-with-string-named-argument = { FOO(bar: \"bar\") }\ncall-expression-with-two-positional-arguments = { FOO(bar, baz) }\ncall-expression-with-positional-and-named-arguments = { FOO(bar, 1, baz: \"baz\") }\nmacro-call = { -term() }\nnested-placeables = {{ FOO() }}\n",
+        "select-expression =\n    { $$sel ->\n       *[a] A\n        [b] B\n    }\nmultiline-variant =\n    { $$sel ->\n       *[a]\n            AAA\n            BBBB\n    }\nnested-select-expression =\n    { $$a ->\n       *[a]\n            { $$b ->\n               *[b] Foo\n            }\n    }\nselector-attribute-expression =\n    { -bar.baz ->\n       *[a] A\n    }\n",
+        "backslash_in_text_element = \\{ placeable }\nescaped_quote = { \"Escaped \\\" quote\" }\nunicode_escape_sequence = { \"\\u0065\" }\n",
+    ]
+
+    for i in 0u64..cases.len() {
+        let src: view str = cases[i]
+        let ast1: Resource = parse(src)?
+        let out1: str = serialize(ast1)
+        assert out1 == src
+        let ast2: Resource = parse(out1)?
+        assert resource_eq_ast(ast1, ast2)
+        assert serialize(ast2) == out1
+    }
+}
+
+test "serialize unnormalized multiline leading dot and crlf roundtrip" {
+    let inputs: Vec<str> = [
+        "unnormalized-message=This message has\n  abnormal spacing and indentation",
+        "key01 = A multiline value\n    continued on the next line\n\n    and also down here.\n\nkey05 =\n\n A multiline value with non-standard\n\n     indentation.\n\nkey06 =\n    A multiline value with {\"placeables\"}\n    {\"at\"} the beginning and the end\n    {\"of lines\"}{\".\"}\n\nkey09 = zero\n     three\n    two\n   one\n  zero\n",
+        "dot-multiline = .Leading dot\n    second line\n    third line\n",
+        "crlf-msg =\r\n    Line one\r\n\r\n    Line two\r\n    .attr = Val\r\n",
+        "-brand = Firefox\n    .case = { $$c ->\n        [gen] Firefoxa\n       *[nom] Firefox\n    }\nwelcome = Hello from { -brand(c: \"nom\") }!\n",
+    ]
+
+    for i in 0u64..inputs.len() {
+        let ast1: Resource = parse(inputs[i])?
+        let ser1: str = serialize(ast1)
+        let ast2: Resource = parse(ser1)?
+        assert resource_eq_ast(ast1, ast2)
+        let ser2: str = serialize(ast2)
+        assert ser1 == ser2
+    }
+}
+
+test "serialize with_junk option preserves or strips junk" {
+    let src: str = "valid-one = First\nbroken = { 1x }\nvalid-two = Second\n"
+    let pr: ParseResult = parse_with_errors(src)
+    assert pr.errors.len() == 1u64
+
+    let without_junk: str = serialize(pr.resource)
+    assert without_junk == "valid-one = First\nvalid-two = Second\n"
+    let reparsed_clean: Resource = parse(without_junk)?
+    assert resource_eq_ast(reparsed_clean, resource_without_junk(pr.resource))
+
+    let with_junk: str = serialize_with_options(pr.resource, SerializeOptions { with_junk: true })
+    assert with_junk == "valid-one = First\nbroken = { 1x }\nvalid-two = Second\n"
+    let reparsed_junk: ParseResult = parse_with_errors(with_junk)
+    assert resource_eq_ast(reparsed_junk.resource, pr.resource)
+}
+
+test "serialize programmatic AST construction" {
+    let variants: Vec<Variant> = Vec.new()
+    variants.push(Variant {
+        key: VariantKey.Identifier { name: "one" },
+        value: Pattern {
+            elements: [
+                PatternElement.Placeable {
+                    expression: Expression.Inline(InlineExpression.VariableReference {
+                        id: Identifier.new("num"),
+                    }),
+                },
+                PatternElement.TextElement { value: " bar" },
+            ],
+        },
+        default: false,
+    })
+    variants.push(Variant {
+        key: VariantKey.Identifier { name: "other" },
+        value: Pattern {
+            elements: [
+                PatternElement.Placeable {
+                    expression: Expression.Inline(InlineExpression.VariableReference {
+                        id: Identifier.new("num"),
+                    }),
+                },
+                PatternElement.TextElement { value: " bars" },
+            ],
+        },
+        default: true,
+    })
+    let res: Resource = Resource {
+        body: [
+            Entry.Message(Message {
+                id: Identifier.new("foo"),
+                value: .Some(Pattern {
+                    elements: [
+                        PatternElement.Placeable {
+                            expression: Expression.Select {
+                                selector: InlineExpression.VariableReference {
+                                    id: Identifier.new("num"),
+                                },
+                                variants: move variants,
+                            },
+                        },
+                    ],
+                }),
+                attributes: Vec.new(),
+                comment: .Some(Comment { content: ["great message!"] }),
+                span: Span.zero(),
+            }),
+        ],
+    }
+
+    let expected: str = "# great message!\nfoo =\n    { $$num ->\n        [one] { $$num } bar\n       *[other] { $$num } bars\n    }\n"
+    assert serialize(res) == expected
+    assert resource_eq_ast(parse(expected)?, res)
+}

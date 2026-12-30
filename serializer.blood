@@ -1,0 +1,383 @@
+/// Canonical FTL 1.0 AST serializer backed by a single `std.text.Builder`.
+///
+/// Mirrors `fluent-syntax::serializer` layout rules (4-space indentation, `*` tucked into
+/// the default variant's indent column, canonical spacing around `=` and placeables,
+/// blank-line separation around standalone/group/resource comments) while also formatting
+/// merged multiline `TextElement` values cleanly for exact AST roundtrips.
+namespace fluent
+
+/// Options controlling FTL serialization.
+@derive(Copy, Eq, Show)
+pub struct SerializeOptions {
+    /// When `true`, `Entry.Junk` nodes are emitted verbatim in the output.
+    pub with_junk: bool = false,
+}
+
+/// Default `SerializeOptions` (`with_junk: false`).
+pub fn SerializeOptions.default() -> SerializeOptions {
+    SerializeOptions { with_junk: false }
+}
+
+/// Serialize a `Resource` AST into canonical FTL text (skipping `Entry.Junk`).
+pub fn serialize(resource: Resource) -> str {
+    serialize_with_options(resource, SerializeOptions.default())
+}
+
+/// Serialize a `Resource` AST into canonical FTL text using custom `SerializeOptions`.
+pub fn serialize_with_options(resource: Resource, opts: SerializeOptions) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(resource.body.len() * 32u64)
+    serialize_into(resource, opts, mut out)
+    out.finish()
+}
+
+/// Serialize a `Resource` AST straight into a caller-provided `std.text.Builder`.
+pub fn serialize_into(resource: Resource, opts: SerializeOptions, mut out: std.text.Builder) {
+    let w: Writer = Writer { indent_level: 0u64, wrote_non_junk: false }
+    for i in 0u64..resource.body.len() {
+        let entry: view Entry = resource.body[i]
+        let is_junk: bool = false
+        match entry {
+            .Message(msg) => write_message(mut out, mut w, msg),
+            .Term(term) => write_term(mut out, mut w, term),
+            .Comment(comment) => write_free_comment(mut out, mut w, comment, "#"),
+            .GroupComment(comment) => write_free_comment(mut out, mut w, comment, "##"),
+            .ResourceComment(comment) => write_free_comment(mut out, mut w, comment, "###"),
+            .Junk { content, .. } => {
+                is_junk = true
+                if opts.with_junk {
+                    write_literal(mut out, w, content)
+                }
+            }
+        }
+        w.wrote_non_junk = !is_junk
+    }
+}
+
+@derive(Copy)
+priv struct Writer {
+    pub indent_level: u64,
+    pub wrote_non_junk: bool,
+}
+
+@inline
+priv fn ends_with_byte(out: std.text.Builder, b: u8) -> bool {
+    let n: u64 = out.len()
+    n > 0u64 && out.byte(n - 1u64) == b
+}
+
+priv fn write_indent(mut out: std.text.Builder, level: u64) {
+    for _ in 0u64..level {
+        out.push_str("    ")
+    }
+}
+
+priv fn write_newline(mut out: std.text.Builder) {
+    if ends_with_byte(out, '\r') {
+        out.push_byte('\r')
+    }
+    out.push_byte('\n')
+}
+
+priv fn write_literal(mut out: std.text.Builder, w: Writer, text: str) {
+    if ends_with_byte(out, '\n') {
+        write_indent(mut out, w.indent_level)
+    }
+    out.push_str(text)
+}
+
+priv fn write_char_into_indent(mut out: std.text.Builder, w: Writer, ch: u8) requires ch < 128u8 {
+    if ends_with_byte(out, '\n') {
+        write_indent(mut out, w.indent_level)
+    }
+    let len: u64 = out.len()
+    if len > 0u64 {
+        out.truncate(len - 1u64)
+    }
+    out.push_byte(ch)
+}
+
+/// Write a `TextElement` value, indenting each non-empty continuation line after `'\n'`
+/// while keeping blank lines free of trailing whitespace.
+priv fn write_text_element(mut out: std.text.Builder, w: Writer, value: str) {
+    let bytes: [u8] = value
+    let n: u64 = bytes.len()
+    let first_nl: u64 = std.bytes.find_byte(bytes, 0u64, n, '\n')
+    if first_nl == n {
+        if n > 0u64 {
+            write_literal(mut out, w, value)
+        }
+        return
+    }
+    loop (pos: u64 = 0u64, nl: u64 = first_nl) {
+        if nl > pos {
+            if ends_with_byte(out, '\n') {
+                write_indent(mut out, w.indent_level)
+            }
+            out.push_str_range(value, pos, nl - pos)
+        }
+        if nl >= n {
+            break
+        }
+        write_newline(mut out)
+        let next: u64 = nl + 1u64
+        if next >= n {
+            break
+        }
+        let next_nl: u64 = std.bytes.find_byte(bytes, next, n, '\n')
+        continue(next, next_nl)
+    }
+}
+
+priv fn is_fluent_ws_only(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let ch: u8 = b[i]
+        if ch != ' ' && ch != '\r' && ch != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_free_comment(mut out: std.text.Builder, mut w: Writer, comment: Comment, prefix: str) {
+    if w.wrote_non_junk {
+        write_newline(mut out)
+    }
+    write_comment(mut out, w, comment, prefix)
+    write_newline(mut out)
+}
+
+priv fn write_comment(mut out: std.text.Builder, w: Writer, comment: Comment, prefix: str) {
+    for i in 0u64..comment.content.len() {
+        let line: view str = comment.content[i]
+        write_literal(mut out, w, prefix)
+        if !is_fluent_ws_only(line) {
+            write_literal(mut out, w, " ")
+            write_literal(mut out, w, line)
+        }
+        write_newline(mut out)
+    }
+}
+
+priv fn write_message(mut out: std.text.Builder, mut w: Writer, msg: Message) {
+    if msg.comment is .Some(comment) {
+        write_comment(mut out, w, comment, "#")
+    }
+    write_literal(mut out, w, msg.id.name)
+    write_literal(mut out, w, " =")
+    if msg.value is .Some(value) {
+        ser_write_pattern(mut out, mut w, value)
+    }
+    write_attributes(mut out, mut w, msg.attributes)
+    write_newline(mut out)
+}
+
+priv fn write_term(mut out: std.text.Builder, mut w: Writer, term: Term) {
+    if term.comment is .Some(comment) {
+        write_comment(mut out, w, comment, "#")
+    }
+    write_literal(mut out, w, "-")
+    write_literal(mut out, w, term.id.name)
+    write_literal(mut out, w, " =")
+    ser_write_pattern(mut out, mut w, term.value)
+    write_attributes(mut out, mut w, term.attributes)
+    write_newline(mut out)
+}
+
+priv fn is_select_expr(expr: Expression) -> bool {
+    match expr {
+        .Select { .. } => true,
+        .Inline(.Placeable { expression }) => is_select_expr(expression.view()),
+        .Inline(_) => false,
+    }
+}
+
+priv fn pattern_is_multiline(pat: Pattern) -> bool {
+    for i in 0u64..pat.elements.len() {
+        match pat.elements[i] {
+            .TextElement { value } => {
+                let b: [u8] = value
+                if std.bytes.find_byte(b, 0u64, b.len(), '\n') < b.len() {
+                    return true
+                }
+            }
+            .Placeable { expression } => {
+                if is_select_expr(expression) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn pattern_has_leading_dot(pat: Pattern) -> bool {
+    if pat.elements.is_empty() {
+        return false
+    }
+    match pat.elements[0u64] {
+        .TextElement { value } => value.starts_with("."),
+        .Placeable { .. } => false,
+    }
+}
+
+priv fn ser_write_pattern(mut out: std.text.Builder, mut w: Writer, pat: Pattern) {
+    let multiline: bool = pattern_is_multiline(pat)
+    let start_on_newline: bool = !pattern_has_leading_dot(pat) && multiline
+
+    if start_on_newline {
+        write_newline(mut out)
+        w.indent_level += 1u64
+    } else {
+        write_literal(mut out, w, " ")
+        if multiline {
+            w.indent_level += 1u64
+        }
+    }
+
+    for i in 0u64..pat.elements.len() {
+        write_element(mut out, mut w, pat.elements[i])
+    }
+
+    if start_on_newline || multiline {
+        w.indent_level -= 1u64
+    }
+}
+
+priv fn write_attributes(mut out: std.text.Builder, mut w: Writer, attrs: Vec<Attribute>) {
+    if attrs.is_empty() {
+        return
+    }
+    w.indent_level += 1u64
+    for i in 0u64..attrs.len() {
+        write_newline(mut out)
+        let attr: view Attribute = attrs[i]
+        write_literal(mut out, w, ".")
+        write_literal(mut out, w, attr.id.name)
+        write_literal(mut out, w, " =")
+        ser_write_pattern(mut out, mut w, attr.value)
+    }
+    w.indent_level -= 1u64
+}
+
+priv fn write_element(mut out: std.text.Builder, mut w: Writer, elem: PatternElement) {
+    match elem {
+        .TextElement { value } => write_text_element(mut out, w, value),
+        .Placeable { expression } => match expression {
+            .Inline(.Placeable { expression: inner }) => {
+                write_literal(mut out, w, "{{ ")
+                ser_write_expression(mut out, mut w, inner.view())
+                write_literal(mut out, w, " }}")
+            }
+            .Select { .. } => {
+                write_literal(mut out, w, "{ ")
+                ser_write_expression(mut out, mut w, expression)
+                write_literal(mut out, w, "}")
+            }
+            .Inline(_) => {
+                write_literal(mut out, w, "{ ")
+                ser_write_expression(mut out, mut w, expression)
+                write_literal(mut out, w, " }")
+            }
+        },
+    }
+}
+
+priv fn ser_write_expression(mut out: std.text.Builder, mut w: Writer, expr: Expression) {
+    match expr {
+        .Inline(inline) => write_inline_expression(mut out, mut w, inline),
+        .Select { selector, variants } => write_select_expression(mut out, mut w, selector, variants),
+    }
+}
+
+priv fn write_inline_expression(mut out: std.text.Builder, mut w: Writer, expr: InlineExpression) {
+    match expr {
+        .StringLiteral { value } => {
+            write_literal(mut out, w, "\"")
+            write_literal(mut out, w, value)
+            write_literal(mut out, w, "\"")
+        }
+        .NumberLiteral { value } => write_literal(mut out, w, value),
+        .VariableReference { id } => {
+            write_literal(mut out, w, "$")
+            write_literal(mut out, w, id.name)
+        }
+        .FunctionReference { id, arguments } => {
+            write_literal(mut out, w, id.name)
+            write_call_arguments(mut out, mut w, arguments)
+        }
+        .MessageReference { id, attribute } => {
+            write_literal(mut out, w, id.name)
+            if attribute is .Some(attr) {
+                write_literal(mut out, w, ".")
+                write_literal(mut out, w, attr.name)
+            }
+        }
+        .TermReference { id, attribute, arguments } => {
+            write_literal(mut out, w, "-")
+            write_literal(mut out, w, id.name)
+            if attribute is .Some(attr) {
+                write_literal(mut out, w, ".")
+                write_literal(mut out, w, attr.name)
+            }
+            if arguments is .Some(args) {
+                write_call_arguments(mut out, mut w, args)
+            }
+        }
+        .Placeable { expression } => {
+            write_literal(mut out, w, "{")
+            ser_write_expression(mut out, mut w, expression.view())
+            write_literal(mut out, w, "}")
+        }
+    }
+}
+
+priv fn write_select_expression(
+    mut out: std.text.Builder,
+    mut w: Writer,
+    selector: InlineExpression,
+    variants: Vec<Variant>,
+) {
+    write_inline_expression(mut out, mut w, selector)
+    write_literal(mut out, w, " ->")
+    write_newline(mut out)
+    w.indent_level += 1u64
+    for i in 0u64..variants.len() {
+        let v: view Variant = variants[i]
+        if v.default {
+            write_char_into_indent(mut out, w, '*')
+        }
+        write_literal(mut out, w, "[")
+        match v.key {
+            .Identifier { name } => write_literal(mut out, w, name),
+            .NumberLiteral { value } => write_literal(mut out, w, value),
+        }
+        write_literal(mut out, w, "]")
+        ser_write_pattern(mut out, mut w, v.value)
+        write_newline(mut out)
+    }
+    w.indent_level -= 1u64
+}
+
+priv fn write_call_arguments(mut out: std.text.Builder, mut w: Writer, args: CallArguments) {
+    let wrote_any: bool = false
+    write_literal(mut out, w, "(")
+    for i in 0u64..args.positional.len() {
+        if wrote_any {
+            write_literal(mut out, w, ", ")
+        }
+        write_inline_expression(mut out, mut w, args.positional[i])
+        wrote_any = true
+    }
+    for i in 0u64..args.named.len() {
+        if wrote_any {
+            write_literal(mut out, w, ", ")
+        }
+        let na: view NamedArgument = args.named[i]
+        write_literal(mut out, w, na.name.name)
+        write_literal(mut out, w, ": ")
+        write_inline_expression(mut out, mut w, na.value)
+        wrote_any = true
+    }
+    write_literal(mut out, w, ")")
+}

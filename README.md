@@ -1,0 +1,163 @@
+# fluent
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/fluent@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure-Blood **Mozilla Project Fluent (FTL 1.0)** localization parser, typed AST, canonical FTL serializer, Unicode CLDR cardinal/ordinal plural rules, built-in `NUMBER` & `DATETIME` formatters, and `FluentBundle` message resolver.
+
+- **Pure & sandbox-safe:** `caps: []`, `0 unsafe`, zero external dependencies, HashDoS-resistant entry/argument maps (`std.SecureMap`), anti-DoS placeable expansion limit (`MAX_PLACEABLES = 100`, blocking Billion Laughs attacks), and parser nesting depth guard (`MAX_PARSE_DEPTH = 128`).
+- **Performance-first:** byte-sliced `[u8]` scanning via `std.bytes.find_byte`/`find_byte2`/`find_byte3`, single `std.text.Builder` output assembly with zero intermediate element string allocations, fast path for single-text patterns, and comment-skipping `parse_runtime`.
+- **Portable:** runs identically on native targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+- **Inspired by:** [`projectfluent/fluent-rs`](https://github.com/projectfluent/fluent-rs) (`fluent-syntax`, `fluent-bundle`).
+
+## Installation
+
+Add `fluent` to your Blood package:
+
+```sh
+blood pkg add github:Blood-Libs/fluent@v0.1.0
+```
+
+## Quick Start
+
+### Format messages, attributes, and CLDR plurals
+
+```blood
+let ftl: str = "
+-brand-name = Firefox
+welcome = Welcome to { -brand-name }, { $$name }!
+    .tooltip = Signed in as { $$name }
+emails = { $$unread ->
+    [one] You have { $$unread } unread message.
+   *[other] You have { $$unread } unread messages.
+}
+"
+
+let bundle: fluent.FluentBundle = fluent.FluentBundle.new("en-US")
+bundle.add_ftl(ftl)?
+
+let args: fluent.FluentArgs = fluent.FluentArgs.new()
+args.set_str("name", "Alice")
+args.set_int("unread", 1i64)
+
+let errors: Vec<fluent.FluentError> = Vec.new()
+// BiDi isolation marks (\u{2068}...\u{2069}) are enabled by default, matching fluent-rs.
+let greeting: Option<str> = bundle.format_message("welcome", .Some(args.clone()), mut errors)
+// .Some("Welcome to Firefox, \u{2068}Alice\u{2069}!")
+
+bundle.set_use_isolating(false)
+let inbox: Option<str> = bundle.format_message("emails", .Some(args.clone()), mut errors)
+// .Some("You have 1 unread message.")
+let tip: Option<str> = bundle.format_attribute("welcome", "tooltip", .Some(args), mut errors)
+// .Some("Signed in as Alice")
+```
+
+### Built-in `NUMBER` (cardinal, ordinal, precision, grouping, currency, percent) & `DATETIME`
+
+```blood
+let ftl: str = "
+rank = { NUMBER($$n, type: \"ordinal\") ->
+    [one] { $$n }st
+    [two] { $$n }nd
+    [few] { $$n }rd
+   *[other] { $$n }th
+}
+total = Total: { NUMBER($$amount, style: \"currency\", currency: \"USD\", minimumFractionDigits: 2, useGrouping: \"true\") }
+updated = Updated on { DATETIME($$date, dateStyle: \"medium\") }
+"
+
+let bundle: fluent.FluentBundle = fluent.FluentBundle.new("en-US")
+bundle.set_use_isolating(false)
+bundle.add_ftl(ftl)?
+
+let args: fluent.FluentArgs = fluent.FluentArgs.new()
+args.set_int("n", 22i64)
+args.set_float("amount", 1299.5)
+args.set_str("date", "2026-12-30T14:05:00Z")
+
+let errors: Vec<fluent.FluentError> = Vec.new()
+// rank    -> "22nd"
+// total   -> "Total: $1,299.50"
+// updated -> "Updated on Dec 30, 2026"
+```
+
+### Register custom Fluent functions
+
+```blood
+priv fn fn_shout(pos: Vec<fluent.FluentValue>, _named: fluent.FluentArgs) -> fluent.FluentValue {
+    if pos.len() == 1u64 {
+        if pos[0u64] is .Str(s) {
+            return fluent.FluentValue.Str(std.text.upper(s))
+        }
+    }
+    fluent.FluentValue.Error
+}
+
+let bundle: fluent.FluentBundle = fluent.FluentBundle.new("en-US")
+bundle.set_use_isolating(false)
+bundle.register_function("SHOUT", fn_shout)
+bundle.add_ftl("alert = { SHOUT($$msg) }\n")?
+```
+
+### Parse with error recovery and serialize canonically
+
+```blood
+let raw: str = "unnormalized=First line\n  second line\nbroken = { 1x }\nvalid = OK\n"
+let res: fluent.ParseResult = fluent.parse_with_errors(raw)
+// res.errors.len() == 1 (Junk entry preserved for `broken = { 1x }`)
+
+// Canonical FTL serialization (strips Junk by default; set `with_junk: true` to preserve)
+let clean: str = fluent.serialize(res.resource)
+```
+
+### Standalone CLDR Plural Rules
+
+```blood
+let ru: fluent.PluralRules = fluent.PluralRules.new("ru", fluent.PluralRuleType.Cardinal)
+// ru.select_i64(21) == PluralCategory.One
+// ru.select_i64(22) == PluralCategory.Few
+// ru.select_i64(11) == PluralCategory.Many
+
+let ar: fluent.PluralRules = fluent.PluralRules.new("ar", fluent.PluralRuleType.Cardinal)
+// Supports all 6 CLDR categories: Zero, One, Two, Few, Many, Other
+```
+
+## Public API Overview
+
+- **Parsing (`fluent-syntax`):** `fluent.parse`, `fluent.parse_with_errors`, `fluent.parse_runtime`, `fluent.ParseResult`, `fluent.ParseError`, `fluent.ParseErrorKind`, `fluent.ParseErrors`, `fluent.MAX_PARSE_DEPTH`
+- **AST & Escapes:** `fluent.Resource`, `fluent.Entry`, `fluent.Message`, `fluent.Term`, `fluent.Attribute`, `fluent.Comment`, `fluent.Identifier`, `fluent.Pattern`, `fluent.PatternElement`, `fluent.Expression`, `fluent.InlineExpression`, `fluent.Variant`, `fluent.VariantKey`, `fluent.CallArguments`, `fluent.NamedArgument`, `fluent.Span`, `fluent.resource_eq_ast`, `fluent.resource_without_junk`, `fluent.unescape_unicode`, `fluent.unescape_unicode_into`
+- **Canonical Serializer:** `fluent.serialize`, `fluent.serialize_with_options`, `fluent.serialize_into`, `fluent.SerializeOptions`
+- **CLDR Plural Rules:** `fluent.Locale`, `fluent.PluralCategory`, `fluent.PluralRuleType`, `fluent.PluralOperands`, `fluent.PluralRules`
+- **Values & Args:** `fluent.FluentValue`, `fluent.FluentNumber`, `fluent.NumberStyle`, `fluent.CurrencyDisplay`, `fluent.FluentArgs`, `fluent.format_number_into`, `fluent.format_value_into`
+- **Bundle & Resolver (`fluent-bundle`):** `fluent.FluentBundle`, `fluent.FluentResource`, `fluent.FluentFn`, `fluent.TextTransform`, `fluent.ValueFormatter`, `fluent.FluentError`, `fluent.ResolverError`, `fluent.ReferenceKind`, `fluent.EntryKind`, `fluent.BundleErrors`, `fluent.MAX_PLACEABLES`, `fluent.builtin_number`, `fluent.builtin_datetime`, `fluent.bundle_from_ftl`
+
+## Feature & Parity Matrix vs `projectfluent/fluent-rs`
+
+| Area | Feature | Status |
+|---|---|---|
+| **Syntax & Parser** | Messages (`id = val` + `.attr`), Terms (`-id = val` + `.attr`), Comments (`#`, `##`, `###`, attachment `< 2` blank lines) | Full |
+| **Syntax & Parser** | All placeable expressions: `StringLiteral` (`\"`, `\\`, `\uXXXX`, `\UXXXXXX`), `NumberLiteral`, `VariableReference`, `MessageReference`, `TermReference` (with attributes & call args), `FunctionReference`, `Select`, nested `Placeable` | Full |
+| **Syntax & Parser** | Multiline common-indent stripping, blank-line preservation, CRLF normalization, leading-dot rules | Full |
+| **Syntax & Parser** | Junk error recovery (`parse_with_errors`, `parse_runtime`) + anti-DoS depth guard (`MAX_PARSE_DEPTH = 128`) | Full |
+| **Serializer** | Canonical 4-space layout, `*` indent tucking, comments, `SerializeOptions { with_junk }`, lossless AST roundtrip (including merged multiline patterns & CRLF) | Full |
+| **Plural Rules** | Pure-Blood Unicode CLDR LDML operand calculation (`n`/`i`/`v`/`w`/`f`/`t`) + Cardinal & Ordinal rules across 45+ world locales (`en`, `pt`/`pt-BR`, `pt-PT`, `es`, `fr`, `de`, `it`, `nl`, `sv`, `ru`, `uk`, `pl`, `cs`, `sk`, `hr`, `sr`, `sl`, `ar`, `he`, `ro`, `lt`, `lv`, `cy`, `hi`, `bn`, `tr`, `ja`, `zh`, `ko`, etc.) | Full |
+| **Bundle & Resolver** | `add_resource` (override reporting), `add_resource_overriding`, `has_message`, `get_message`, `format_pattern`, `write_pattern`, `format_message`, `format_attribute` | Full |
+| **Bundle & Resolver** | Parameterized terms with strict lexical scoping isolation (`-term(arg: "val")`), term attributes as selectors | Full |
+| **Bundle & Resolver** | Unicode BiDi isolation marks (`\u{2068}`/`\u{2069}`, default `true`, matching `fluent-rs` skip rules) | Full |
+| **Bundle & Resolver** | Cycle detection (`ResolverError.Cyclic`) and Billion Laughs expansion limit (`MAX_PLACEABLES = 100`) | Full |
+| **Built-ins & Hooks** | Built-in `NUMBER(...)` (`minimumFractionDigits`, `maximumFractionDigits`, `minimumIntegerDigits`, `useGrouping`, `type`, `style`, `currency`, `currencyDisplay`) and `DATETIME(...)` (ISO-8601 + Unix epoch, localized months/weekdays) | Full (exceeds `fluent-rs` built-ins) |
+| **Built-ins & Hooks** | Custom functions (`register_function` / `add_function`), `set_transform`, `set_formatter` | Full |
+| **Locale I18n Data** | Full ICU4X/CLDR `Intl.NumberFormat` locale-specific decimal/grouping separators and timezone conversion | Simplified (uses `.` decimal and `,` grouping by default; plug custom formatters via `set_formatter`; `DATETIME` formats UTC / naive timestamps) |
+| **Resource Manager** | Multi-locale async bundle fallback & filesystem loading (`fluent-fallback`, `fluent-resmgr`) | Out of scope (`caps: []` pure core) |
+
+## Limitations
+
+- **Number formatting separators:** Default `NUMBER(...)` formatting uses `.` for the decimal separator and `,` when `useGrouping: "true"` is requested (consistent with `fluent-rs`'s default `FluentNumber::as_string` behavior). Applications requiring locale-specific decimal/grouping punctuation (e.g., `1.234,56` for `pt-BR`/`de`) can install a custom hook via `bundle.set_formatter(...)`.
+- **`DATETIME` timezones & locales:** `DATETIME(...)` parses ISO-8601 strings and Unix epoch timestamps in UTC/naive wall time without IANA timezone database conversions, and ships built-in localized month/weekday tables for `en`, `pt`, `es`, `fr`, `de`, `ja`, and `zh` (with English fallback for other locales).
+- **Non-capturing callbacks:** Because Blood `v0.0.26` stored `fn(...)` values are non-capturing function pointers, `register_function`, `set_transform`, and `set_formatter` accept plain function pointers.
+
+## License & Attribution
+
+Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Independent pure-Blood implementation inspired by Mozilla's [`projectfluent/fluent-rs`](https://github.com/projectfluent/fluent-rs).

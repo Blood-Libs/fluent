@@ -1,0 +1,904 @@
+/// `FluentBundle` and pattern/message resolver with full `fluent-bundle` parity:
+/// - Locale-aware CLDR cardinal & ordinal plural selection
+/// - Built-in `NUMBER` and `DATETIME` functions + custom `register_function` hooks
+/// - Configurable Unicode BiDi isolation marks (`\u{2068}`/`\u{2069}`, default `true`)
+/// - Parameterized term lexical scoping (`-term(arg: "val")`)
+/// - Cycle detection (`ResolverError.Cyclic`)
+/// - Billion Laughs / quadratic blowup protection (`MAX_PLACEABLES = 100`)
+/// - Single `std.text.Builder` output buffer & `std.SecureMap` entry tables.
+namespace fluent
+
+/// Maximum number of placeables resolved during a single formatting pass (anti-DoS).
+pub const MAX_PLACEABLES: u64 = 100u64
+
+/// Unicode First Strong Isolate (`U+2068`) and Pop Directional Isolate (`U+2069`).
+priv const BIDI_FSI: u32 = 0x2068u32
+priv const BIDI_PDI: u32 = 0x2069u32
+
+/// Non-capturing custom Fluent function callback.
+@derive(Copy)
+pub struct FluentFn {
+    pub handler: fn(Vec<FluentValue>, FluentArgs) -> FluentValue,
+}
+
+/// Construct a `FluentFn` wrapper from a function pointer.
+pub fn FluentFn.new(handler: fn(Vec<FluentValue>, FluentArgs) -> FluentValue) -> FluentFn {
+    FluentFn { handler }
+}
+
+/// Optional text-element transform callback (e.g. pseudolocalization).
+@derive(Copy)
+pub struct TextTransform {
+    pub handler: fn(str) -> str,
+}
+
+/// Construct a `TextTransform` wrapper.
+pub fn TextTransform.new(handler: fn(str) -> str) -> TextTransform {
+    TextTransform { handler }
+}
+
+/// Optional custom `FluentValue` formatter override.
+@derive(Copy)
+pub struct ValueFormatter {
+    pub handler: fn(FluentValue) -> Option<str>,
+}
+
+/// Construct a `ValueFormatter` wrapper.
+pub fn ValueFormatter.new(handler: fn(FluentValue) -> Option<str>) -> ValueFormatter {
+    ValueFormatter { handler }
+}
+
+@derive(Copy, Eq)
+priv struct EntryLoc {
+    pub res_idx: u64,
+    pub entry_idx: u64,
+}
+
+@derive(Copy, Eq)
+priv enum PatternKey {
+    Root,
+    Msg { res_idx: u64, entry_idx: u64 },
+    MsgAttr { res_idx: u64, entry_idx: u64, attr_idx: u64 },
+    Term { res_idx: u64, entry_idx: u64 },
+    TermAttr { res_idx: u64, entry_idx: u64, attr_idx: u64 },
+}
+
+/// Parsed localization resource ready to be added to one or more `FluentBundle` instances.
+@derive(Eq)
+pub struct FluentResource {
+    pub resource: Resource,
+}
+
+/// Parse FTL text into a `FluentResource`. Fails with `ParseErrors` (which preserves
+/// the recovered resource) if syntax errors occurred.
+pub fn FluentResource.try_new(source: str) -> FluentResource fails { ParseErrors } {
+    let resource: Resource = parse(source)?
+    FluentResource { resource: move resource }
+}
+
+/// Parse FTL text with recovery into a `FluentResource` plus any syntax errors.
+pub fn FluentResource.from_str_with_errors(source: str) -> (FluentResource, Vec<ParseError>) {
+    let parsed: ParseResult = parse_with_errors(source)
+    (FluentResource { resource: move parsed.resource }, move parsed.errors)
+}
+
+/// Collection of localization messages, terms, and functions for a locale.
+pub struct FluentBundle {
+    pub locales: Vec<Locale>,
+    priv resources: Vec<Resource>,
+    priv messages: std.SecureMap<str, EntryLoc>,
+    priv terms: std.SecureMap<str, EntryLoc>,
+    priv functions: std.SecureMap<str, FluentFn>,
+    pub use_isolating: bool = true,
+    pub enable_builtins: bool = true,
+    pub max_placeables: u64 = MAX_PLACEABLES,
+    priv transform: Option<TextTransform>,
+    priv formatter: Option<ValueFormatter>,
+}
+
+/// Create a `FluentBundle` for a single BCP-47 locale tag (e.g. `"en-US"`, `"pt-BR"`, `"ru"`).
+pub fn FluentBundle.new(locale_tag: str) -> FluentBundle {
+    let locales: Vec<Locale> = Vec.with_capacity(1u64)
+    locales.push(Locale.parse(locale_tag))
+    FluentBundle.from_locales(move locales, fluent_sip_key())
+}
+
+/// Create a `FluentBundle` with a fallback chain of BCP-47 locale tags.
+pub fn FluentBundle.new_with_locales(locale_tags: Vec<str>) -> FluentBundle {
+    let locales: Vec<Locale> = Vec.with_capacity(std.num.max(locale_tags.len(), 1u64))
+    if locale_tags.is_empty() {
+        locales.push(Locale.default())
+    } else {
+        for i in 0u64..locale_tags.len() {
+            locales.push(Locale.parse(locale_tags[i]))
+        }
+    }
+    FluentBundle.from_locales(move locales, fluent_sip_key())
+}
+
+/// Create a `FluentBundle` with a caller-supplied `std.crypto.SipKey`.
+pub fn FluentBundle.with_key(locale_tag: str, key: std.crypto.SipKey) -> FluentBundle {
+    let locales: Vec<Locale> = Vec.with_capacity(1u64)
+    locales.push(Locale.parse(locale_tag))
+    FluentBundle.from_locales(move locales, key)
+}
+
+priv fn FluentBundle.from_locales(move locales: Vec<Locale>, key: std.crypto.SipKey) -> FluentBundle {
+    FluentBundle {
+        locales: move locales,
+        resources: Vec.new(),
+        messages: std.SecureMap.with_key<str, EntryLoc>(key),
+        terms: std.SecureMap.with_key<str, EntryLoc>(key),
+        functions: std.SecureMap.with_key<str, FluentFn>(key),
+        use_isolating: true,
+        enable_builtins: true,
+        max_placeables: MAX_PLACEABLES,
+        transform: .None,
+        formatter: .None,
+    }
+}
+
+/// Primary locale of the bundle (defaults to `"en"`).
+pub fn FluentBundle.primary_locale(b: FluentBundle) -> Locale {
+    if b.locales.is_empty() {
+        Locale.default()
+    } else {
+        b.locales[0u64].clone()
+    }
+}
+
+/// Enable or disable Unicode BiDi isolation marks (`\u{2068}`/`\u{2069}`).
+pub fn FluentBundle.set_use_isolating(mut b: FluentBundle, value: bool) {
+    b.use_isolating = value
+}
+
+/// Enable or disable built-in `NUMBER` and `DATETIME` functions.
+pub fn FluentBundle.set_enable_builtins(mut b: FluentBundle, value: bool) {
+    b.enable_builtins = value
+}
+
+/// Override the per-format placeable expansion limit (default `MAX_PLACEABLES = 100`).
+pub fn FluentBundle.set_max_placeables(mut b: FluentBundle, limit: u64) {
+    b.max_placeables = limit
+}
+
+/// Install or clear a text transform callback applied to `TextElement` fragments.
+pub fn FluentBundle.set_transform(mut b: FluentBundle, transform: Option<TextTransform>) {
+    b.transform = transform
+}
+
+/// Install or clear a custom `FluentValue` formatter override.
+pub fn FluentBundle.set_formatter(mut b: FluentBundle, formatter: Option<ValueFormatter>) {
+    b.formatter = formatter
+}
+
+/// Register or replace a custom Fluent function (takes precedence over built-ins).
+pub fn FluentBundle.register_function(
+    mut b: FluentBundle,
+    name: str,
+    handler: fn(Vec<FluentValue>, FluentArgs) -> FluentValue,
+) {
+    b.functions.insert(name.clone(), FluentFn.new(handler))
+}
+
+/// Register a custom Fluent function, failing with `FluentError.Overriding` if already present.
+pub fn FluentBundle.add_function(
+    mut b: FluentBundle,
+    name: str,
+    handler: fn(Vec<FluentValue>, FluentArgs) -> FluentValue,
+) -> () fails { FluentError } {
+    if b.functions.contains_str(name) {
+        fail FluentError.Overriding { kind: EntryKind.Function, id: name.clone() }
+    }
+    b.functions.insert(name.clone(), FluentFn.new(handler))
+}
+
+/// Add a parsed `Resource` to the bundle without overriding existing messages/terms.
+/// Any duplicate message/term IDs are skipped and reported via `BundleErrors`.
+pub fn FluentBundle.add_resource(mut b: FluentBundle, move res: Resource) -> () fails { BundleErrors } {
+    let errors: Vec<FluentError> = Vec.new()
+    let res_idx: u64 = b.resources.len()
+
+    for entry_idx in 0u64..res.body.len() {
+        match res.body[entry_idx] {
+            .Message(msg) => {
+                if b.messages.contains_str(msg.id.name) {
+                    errors.push(FluentError.Overriding {
+                        kind: EntryKind.Message,
+                        id: msg.id.name.clone(),
+                    })
+                } else {
+                    b.messages.insert(msg.id.name.clone(), EntryLoc { res_idx, entry_idx })
+                }
+            }
+            .Term(term) => {
+                if b.terms.contains_str(term.id.name) {
+                    errors.push(FluentError.Overriding {
+                        kind: EntryKind.Term,
+                        id: term.id.name.clone(),
+                    })
+                } else {
+                    b.terms.insert(term.id.name.clone(), EntryLoc { res_idx, entry_idx })
+                }
+            }
+            _ => {}
+        }
+    }
+
+    b.resources.push(move res)
+
+    if !errors.is_empty() {
+        fail BundleErrors { errors: move errors }
+    }
+}
+
+/// Add a parsed `Resource` to the bundle, overriding any existing messages/terms with the same ID.
+pub fn FluentBundle.add_resource_overriding(mut b: FluentBundle, move res: Resource) {
+    let res_idx: u64 = b.resources.len()
+
+    for entry_idx in 0u64..res.body.len() {
+        match res.body[entry_idx] {
+            .Message(msg) => {
+                b.messages.insert(msg.id.name.clone(), EntryLoc { res_idx, entry_idx })
+            }
+            .Term(term) => {
+                b.terms.insert(term.id.name.clone(), EntryLoc { res_idx, entry_idx })
+            }
+            _ => {}
+        }
+    }
+
+    b.resources.push(move res)
+}
+
+/// Parse FTL source (with Junk recovery) and add to the bundle without overriding.
+/// Reports any parse errors and duplicate-entry errors via `BundleErrors`.
+pub fn FluentBundle.add_ftl(mut b: FluentBundle, source: str) -> () fails { BundleErrors } {
+    let parsed: ParseResult = parse_runtime(source)
+    let all_errors: Vec<FluentError> = Vec.with_capacity(parsed.errors.len())
+    for e in move parsed.errors {
+        all_errors.push(FluentError.Parser(move e))
+    }
+    try {
+        b.add_resource(move parsed.resource)?
+    } catch {
+        BundleErrors { errors } => {
+            for e in move errors {
+                all_errors.push(move e)
+            }
+        }
+    }
+    if !all_errors.is_empty() {
+        fail BundleErrors { errors: move all_errors }
+    }
+}
+
+/// Parse FTL source (with Junk recovery) and add overriding existing entries.
+/// Returns any non-fatal `ParseError`s encountered.
+pub fn FluentBundle.add_ftl_overriding(mut b: FluentBundle, source: str) -> Vec<ParseError> {
+    let parsed: ParseResult = parse_runtime(source)
+    b.add_resource_overriding(move parsed.resource)
+    move parsed.errors
+}
+
+/// True when the bundle contains a public message with identifier `id`.
+pub fn FluentBundle.has_message(b: FluentBundle, id: str) -> bool {
+    b.messages.contains_str(id)
+}
+
+/// True when the bundle contains a term with identifier `id` (without leading `-`).
+pub fn FluentBundle.has_term(b: FluentBundle, id: str) -> bool {
+    b.terms.contains_str(id)
+}
+
+/// Clone a public `Message` by ID, if present.
+pub fn FluentBundle.get_message(b: FluentBundle, id: str) -> Option<Message> {
+    let .Some(loc) = b.messages.get_cloned_str(id) else {
+        return .None
+    }
+    match b.resources[loc.res_idx].body[loc.entry_idx] {
+        .Message(msg) => .Some(msg.clone()),
+        _ => .None,
+    }
+}
+
+/// Borrow a public `Message` by ID without cloning.
+pub fn FluentBundle.get_message_view(b: FluentBundle, id: str) -> Option<view Message> {
+    let .Some(loc) = b.messages.get_cloned_str(id) else {
+        return .None
+    }
+    match b.resources[loc.res_idx].body[loc.entry_idx] {
+        .Message(msg) => .Some(msg),
+        _ => .None,
+    }
+}
+
+/// Format an arbitrary `Pattern` into `out` using a single `std.text.Builder`.
+pub fn FluentBundle.write_pattern(
+    b: FluentBundle,
+    mut out: std.text.Builder,
+    pattern: Pattern,
+    args: Option<FluentArgs>,
+    mut errors: Vec<FluentError>,
+) {
+    let scope: Scope = Scope.new(b.primary_locale())
+    write_pattern_inner(b, args, mut scope, mut errors, mut out, pattern, PatternKey.Root)
+}
+
+/// Format an arbitrary `Pattern` into an owned `str`.
+pub fn FluentBundle.format_pattern(
+    b: FluentBundle,
+    pattern: Pattern,
+    args: Option<FluentArgs>,
+    mut errors: Vec<FluentError>,
+) -> str {
+    // Fast path for single plain TextElement (zero Builder overhead)
+    if pattern.elements.len() == 1u64 {
+        if pattern.elements[0u64] is .TextElement { value } {
+            if b.transform is .Some(tr) {
+                let f = tr.handler
+                return f(value).clone()
+            }
+            return value.clone()
+        }
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    b.write_pattern(mut out, pattern, args, mut errors)
+    out.finish()
+}
+
+/// Format a message's primary value by `id`. Returns `.None` if the message does not exist
+/// or has no value (attributes-only message).
+pub fn FluentBundle.format_message(
+    b: FluentBundle,
+    id: str,
+    args: Option<FluentArgs>,
+    mut errors: Vec<FluentError>,
+) -> Option<str> {
+    let .Some(loc) = b.messages.get_cloned_str(id) else {
+        return .None
+    }
+    match b.resources[loc.res_idx].body[loc.entry_idx] {
+        .Message(msg) => {
+            let .Some(pat) = msg.value else {
+                return .None
+            }
+            if pat.elements.len() == 1u64 {
+                if pat.elements[0u64] is .TextElement { value } {
+                    if b.transform is .Some(tr) {
+                        let f = tr.handler
+                        return .Some(f(value).clone())
+                    }
+                    return .Some(value.clone())
+                }
+            }
+            let out: std.text.Builder = std.text.Builder.with_capacity(64u64)
+            let scope: Scope = Scope.new(b.primary_locale())
+            let key: PatternKey = PatternKey.Msg { res_idx: loc.res_idx, entry_idx: loc.entry_idx }
+            write_pattern_inner(b, args, mut scope, mut errors, mut out, pat, key)
+            .Some(out.finish())
+        }
+        _ => .None,
+    }
+}
+
+/// Format a message attribute (`id.attr`). Returns `.None` if either the message or attribute is absent.
+pub fn FluentBundle.format_attribute(
+    b: FluentBundle,
+    id: str,
+    attr: str,
+    args: Option<FluentArgs>,
+    mut errors: Vec<FluentError>,
+) -> Option<str> {
+    let .Some(loc) = b.messages.get_cloned_str(id) else {
+        return .None
+    }
+    match b.resources[loc.res_idx].body[loc.entry_idx] {
+        .Message(msg) => {
+            for attr_idx in 0u64..msg.attributes.len() {
+                if msg.attributes[attr_idx].id.name == attr {
+                    let pat: view Pattern = msg.attributes[attr_idx].value
+                    if pat.elements.len() == 1u64 {
+                        if pat.elements[0u64] is .TextElement { value } {
+                            if b.transform is .Some(tr) {
+                                let f = tr.handler
+                                return .Some(f(value).clone())
+                            }
+                            return .Some(value.clone())
+                        }
+                    }
+                    let out: std.text.Builder = std.text.Builder.with_capacity(64u64)
+                    let scope: Scope = Scope.new(b.primary_locale())
+                    let key: PatternKey = PatternKey.MsgAttr {
+                        res_idx: loc.res_idx,
+                        entry_idx: loc.entry_idx,
+                        attr_idx,
+                    }
+                    write_pattern_inner(b, args, mut scope, mut errors, mut out, pat, key)
+                    return .Some(out.finish())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// ============================================================================
+// Resolver internals
+// ============================================================================
+
+priv struct Scope {
+    pub locale: Locale,
+    pub local_args_stack: Vec<FluentArgs>,
+    pub placeables: u64,
+    pub traveled: Vec<PatternKey>,
+    pub dirty: bool,
+}
+
+priv fn Scope.new(move locale: Locale) -> Scope {
+    Scope {
+        locale: move locale,
+        local_args_stack: Vec.new(),
+        placeables: 0u64,
+        traveled: Vec.with_capacity(4u64),
+        dirty: false,
+    }
+}
+
+priv fn expr_needs_isolation(b: FluentBundle, pat_len: u64, expr: Expression) -> bool {
+    if !b.use_isolating || pat_len <= 1u64 {
+        return false
+    }
+    match expr {
+        .Inline(.MessageReference { .. })
+        | .Inline(.TermReference { .. })
+        | .Inline(.StringLiteral { .. }) => false,
+        _ => true,
+    }
+}
+
+priv fn write_pattern_inner(
+    b: FluentBundle,
+    args: Option<FluentArgs>,
+    mut scope: Scope,
+    mut errors: Vec<FluentError>,
+    mut out: std.text.Builder,
+    pat: Pattern,
+    key: PatternKey,
+) {
+    let len: u64 = pat.elements.len()
+    for i in 0u64..len {
+        if scope.dirty {
+            return
+        }
+        match pat.elements[i] {
+            .TextElement { value } => {
+                if b.transform is .Some(tr) {
+                    let f = tr.handler
+                    out.push_str(f(value))
+                } else {
+                    out.push_str(value)
+                }
+            }
+            .Placeable { expression } => {
+                scope.placeables += 1u64
+                if scope.placeables > b.max_placeables {
+                    scope.dirty = true
+                    errors.push(FluentError.Resolver(ResolverError.TooManyPlaceables))
+                    return
+                }
+                let isolate: bool = expr_needs_isolation(b, len, expression)
+                if isolate {
+                    let _ = out.push_scalar(BIDI_FSI)
+                }
+                if scope.traveled.is_empty() && key != PatternKey.Root {
+                    scope.traveled.push(key)
+                }
+                write_expression(b, args, mut scope, mut errors, mut out, expression)
+                if scope.dirty {
+                    out.push_byte('{')
+                    write_expr_error(mut out, expression)
+                    out.push_byte('}')
+                }
+                if isolate {
+                    let _ = out.push_scalar(BIDI_PDI)
+                }
+            }
+        }
+    }
+}
+
+priv fn track_pattern(
+    b: FluentBundle,
+    args: Option<FluentArgs>,
+    mut scope: Scope,
+    mut errors: Vec<FluentError>,
+    mut out: std.text.Builder,
+    pat: Pattern,
+    key: PatternKey,
+    ref_expr: InlineExpression,
+) {
+    if scope.traveled.contains(key) {
+        errors.push(FluentError.Resolver(ResolverError.Cyclic))
+        out.push_byte('{')
+        write_inline_error(mut out, ref_expr)
+        out.push_byte('}')
+        return
+    }
+    scope.traveled.push(key)
+    write_pattern_inner(b, args, mut scope, mut errors, mut out, pat, key)
+    let _ = scope.traveled.pop() catch { NotFound {} => PatternKey.Root }
+}
+
+priv fn write_expression(
+    b: FluentBundle,
+    args: Option<FluentArgs>,
+    mut scope: Scope,
+    mut errors: Vec<FluentError>,
+    mut out: std.text.Builder,
+    expr: Expression,
+) {
+    match expr {
+        .Inline(inline) => write_inline(b, args, mut scope, mut errors, mut out, inline),
+        .Select { selector, variants } => {
+            let sel_val: FluentValue = resolve_inline(b, args, mut scope, mut errors, selector)
+            let can_match: bool = match sel_val {
+                .Str(_) | .Int(_) | .Float(_) | .Number(_) => true,
+                _ => false,
+            }
+            if can_match {
+                for i in 0u64..variants.len() {
+                    let key_val: FluentValue = match variants[i].key {
+                        .Identifier { name } => FluentValue.Str(name.clone()),
+                        .NumberLiteral { value } => FluentValue.try_number(value),
+                    }
+                    if variant_key_matches(key_val, sel_val, scope.locale) {
+                        write_pattern_inner(
+                            b,
+                            args,
+                            mut scope,
+                            mut errors,
+                            mut out,
+                            variants[i].value,
+                            PatternKey.Root,
+                        )
+                        return
+                    }
+                }
+            }
+            for i in 0u64..variants.len() {
+                if variants[i].default {
+                    write_pattern_inner(
+                        b,
+                        args,
+                        mut scope,
+                        mut errors,
+                        mut out,
+                        variants[i].value,
+                        PatternKey.Root,
+                    )
+                    return
+                }
+            }
+            errors.push(FluentError.Resolver(ResolverError.MissingDefault))
+        }
+    }
+}
+
+priv fn write_fluent_value(b: FluentBundle, mut out: std.text.Builder, val: FluentValue) {
+    if b.formatter is .Some(fmt) {
+        let f = fmt.handler
+        if f(val.clone()) is .Some(custom) {
+            out.push_str(custom)
+            return
+        }
+    }
+    format_value_into(mut out, val)
+}
+
+priv fn write_ref_error(mut errors: Vec<FluentError>, mut out: std.text.Builder, expr: InlineExpression) {
+    errors.push(FluentError.Resolver(ResolverError.Reference(reference_kind_of(expr))))
+    out.push_byte('{')
+    write_inline_error(mut out, expr)
+    out.push_byte('}')
+}
+
+priv fn reference_kind_of(expr: InlineExpression) -> ReferenceKind {
+    match expr {
+        .FunctionReference { id, .. } => ReferenceKind.Function { id: id.name.clone() },
+        .MessageReference { id, attribute } => ReferenceKind.Message {
+            id: id.name.clone(),
+            attribute: match attribute {
+                .Some(a) => .Some(a.name.clone()),
+                .None => .None,
+            },
+        },
+        .TermReference { id, attribute, .. } => ReferenceKind.Term {
+            id: id.name.clone(),
+            attribute: match attribute {
+                .Some(a) => .Some(a.name.clone()),
+                .None => .None,
+            },
+        },
+        .VariableReference { id } => ReferenceKind.Variable { id: id.name.clone() },
+        _ => ReferenceKind.Variable { id: "" },
+    }
+}
+
+priv fn write_expr_error(mut out: std.text.Builder, expr: Expression) {
+    match expr {
+        .Inline(inline) => write_inline_error(mut out, inline),
+        .Select { selector, .. } => write_inline_error(mut out, selector),
+    }
+}
+
+priv fn write_inline_error(mut out: std.text.Builder, expr: InlineExpression) {
+    match expr {
+        .MessageReference { id, attribute: .Some(attr) } => {
+            out.push_str(id.name)
+            out.push_byte('.')
+            out.push_str(attr.name)
+        }
+        .MessageReference { id, attribute: .None } => {
+            out.push_str(id.name)
+        }
+        .TermReference { id, attribute: .Some(attr), .. } => {
+            out.push_byte('-')
+            out.push_str(id.name)
+            out.push_byte('.')
+            out.push_str(attr.name)
+        }
+        .TermReference { id, attribute: .None, .. } => {
+            out.push_byte('-')
+            out.push_str(id.name)
+        }
+        .FunctionReference { id, .. } => {
+            out.push_str(id.name)
+            out.push_str("()")
+        }
+        .VariableReference { id } => {
+            out.push_byte('$')
+            out.push_str(id.name)
+        }
+        .Placeable { expression } => write_expr_error(mut out, expression.view()),
+        .StringLiteral { value } => out.push_str(value),
+        .NumberLiteral { value } => out.push_str(value),
+    }
+}
+
+priv fn eval_call_args(
+    b: FluentBundle,
+    args: Option<FluentArgs>,
+    mut scope: Scope,
+    mut errors: Vec<FluentError>,
+    ca: CallArguments,
+) -> (Vec<FluentValue>, FluentArgs) {
+    let pos_vals: Vec<FluentValue> = Vec.with_capacity(ca.positional.len())
+    for i in 0u64..ca.positional.len() {
+        pos_vals.push(resolve_inline(b, args, mut scope, mut errors, ca.positional[i]))
+    }
+    let named_vals: FluentArgs = FluentArgs.with_capacity(ca.named.len())
+    for i in 0u64..ca.named.len() {
+        let val: FluentValue = resolve_inline(b, args, mut scope, mut errors, ca.named[i].value)
+        named_vals.set(ca.named[i].name.name, move val)
+    }
+    (move pos_vals, move named_vals)
+}
+
+priv fn call_function(
+    b: FluentBundle,
+    name: str,
+    pos_vals: Vec<FluentValue>,
+    named_vals: FluentArgs,
+    locale: Locale,
+) -> Option<FluentValue> {
+    if b.functions.get_cloned_str(name) is .Some(func) {
+        let handler = func.handler
+        return .Some(handler(pos_vals, named_vals).clone())
+    }
+    if b.enable_builtins {
+        if name == "NUMBER" {
+            return .Some(builtin_number(pos_vals, named_vals))
+        }
+        if name == "DATETIME" {
+            return .Some(builtin_datetime(pos_vals, named_vals, locale))
+        }
+    }
+    .None
+}
+
+priv fn write_inline(
+    b: FluentBundle,
+    args: Option<FluentArgs>,
+    mut scope: Scope,
+    mut errors: Vec<FluentError>,
+    mut out: std.text.Builder,
+    expr: InlineExpression,
+) {
+    match expr {
+        .StringLiteral { value } => unescape_unicode_into(mut out, value),
+        .NumberLiteral { value } => {
+            write_fluent_value(b, mut out, FluentValue.try_number(value))
+        }
+        .MessageReference { id, attribute } => {
+            let .Some(loc) = b.messages.get_cloned_str(id.name) else {
+                write_ref_error(mut errors, mut out, expr)
+                return
+            }
+            match b.resources[loc.res_idx].body[loc.entry_idx] {
+                .Message(msg) => {
+                    if attribute is .Some(attr) {
+                        for attr_idx in 0u64..msg.attributes.len() {
+                            if msg.attributes[attr_idx].id.name == attr.name {
+                                let key: PatternKey = PatternKey.MsgAttr {
+                                    res_idx: loc.res_idx,
+                                    entry_idx: loc.entry_idx,
+                                    attr_idx,
+                                }
+                                track_pattern(
+                                    b,
+                                    args,
+                                    mut scope,
+                                    mut errors,
+                                    mut out,
+                                    msg.attributes[attr_idx].value,
+                                    key,
+                                    expr,
+                                )
+                                return
+                            }
+                        }
+                        write_ref_error(mut errors, mut out, expr)
+                    } else if msg.value is .Some(val_pat) {
+                        let key: PatternKey = PatternKey.Msg {
+                            res_idx: loc.res_idx,
+                            entry_idx: loc.entry_idx,
+                        }
+                        track_pattern(b, args, mut scope, mut errors, mut out, val_pat, key, expr)
+                    } else {
+                        errors.push(FluentError.Resolver(ResolverError.NoValue { id: id.name.clone() }))
+                        out.push_byte('{')
+                        write_inline_error(mut out, expr)
+                        out.push_byte('}')
+                    }
+                }
+                _ => write_ref_error(mut errors, mut out, expr),
+            }
+        }
+        .TermReference { id, attribute, arguments } => {
+            let resolved_named: FluentArgs = if arguments is .Some(ca) {
+                let (_, named) = eval_call_args(b, args, mut scope, mut errors, ca)
+                move named
+            } else {
+                FluentArgs.new()
+            }
+            scope.local_args_stack.push(move resolved_named)
+
+            if b.terms.get_cloned_str(id.name) is .Some(loc) {
+                match b.resources[loc.res_idx].body[loc.entry_idx] {
+                    .Term(term) => {
+                        if attribute is .Some(attr) {
+                            for attr_idx in 0u64..term.attributes.len() {
+                                if term.attributes[attr_idx].id.name == attr.name {
+                                    let key: PatternKey = PatternKey.TermAttr {
+                                        res_idx: loc.res_idx,
+                                        entry_idx: loc.entry_idx,
+                                        attr_idx,
+                                    }
+                                    track_pattern(
+                                        b,
+                                        args,
+                                        mut scope,
+                                        mut errors,
+                                        mut out,
+                                        term.attributes[attr_idx].value,
+                                        key,
+                                        expr,
+                                    )
+                                    break
+                                }
+                            } else {
+                                write_ref_error(mut errors, mut out, expr)
+                            }
+                        } else {
+                            let key: PatternKey = PatternKey.Term {
+                                res_idx: loc.res_idx,
+                                entry_idx: loc.entry_idx,
+                            }
+                            track_pattern(b, args, mut scope, mut errors, mut out, term.value, key, expr)
+                        }
+                    }
+                    _ => write_ref_error(mut errors, mut out, expr),
+                }
+            } else {
+                write_ref_error(mut errors, mut out, expr)
+            }
+
+            let _ = scope.local_args_stack.pop() catch { NotFound {} => FluentArgs.new() }
+        }
+        .FunctionReference { id, arguments } => {
+            let (pos_vals, named_vals) = eval_call_args(b, args, mut scope, mut errors, arguments)
+            match call_function(b, id.name, pos_vals, named_vals, scope.locale) {
+                .Some(result) => {
+                    if result is .Error {
+                        write_inline_error(mut out, expr)
+                    } else {
+                        write_fluent_value(b, mut out, result)
+                    }
+                }
+                .None => write_ref_error(mut errors, mut out, expr),
+            }
+        }
+        .VariableReference { id } => {
+            let in_term: bool = !scope.local_args_stack.is_empty()
+            if in_term {
+                let top_idx: u64 = scope.local_args_stack.len() - 1u64
+                if scope.local_args_stack[top_idx].get_cloned(id.name) is .Some(val) {
+                    write_fluent_value(b, mut out, val)
+                } else {
+                    // Missing term parameters fall back silently (no UnknownVariable error), matching fluent-rs.
+                    out.push_byte('{')
+                    write_inline_error(mut out, expr)
+                    out.push_byte('}')
+                }
+            } else if args is .Some(ext_args) {
+                if ext_args.get_cloned(id.name) is .Some(val) {
+                    write_fluent_value(b, mut out, val)
+                } else {
+                    write_ref_error(mut errors, mut out, expr)
+                }
+            } else {
+                write_ref_error(mut errors, mut out, expr)
+            }
+        }
+        .Placeable { expression } => {
+            write_expression(b, args, mut scope, mut errors, mut out, expression.view())
+        }
+    }
+}
+
+priv fn resolve_inline(
+    b: FluentBundle,
+    args: Option<FluentArgs>,
+    mut scope: Scope,
+    mut errors: Vec<FluentError>,
+    expr: InlineExpression,
+) -> FluentValue {
+    match expr {
+        .StringLiteral { value } => FluentValue.Str(unescape_unicode(value)),
+        .NumberLiteral { value } => FluentValue.try_number(value),
+        .VariableReference { id } => {
+            let in_term: bool = !scope.local_args_stack.is_empty()
+            if in_term {
+                let top_idx: u64 = scope.local_args_stack.len() - 1u64
+                if scope.local_args_stack[top_idx].get_cloned(id.name) is .Some(val) {
+                    return move val
+                }
+                return FluentValue.Error
+            }
+            if args is .Some(ext_args) {
+                if ext_args.get_cloned(id.name) is .Some(val) {
+                    return move val
+                }
+            }
+            errors.push(FluentError.Resolver(ResolverError.Reference(reference_kind_of(expr))))
+            FluentValue.Error
+        }
+        .FunctionReference { id, arguments } => {
+            let (pos_vals, named_vals) = eval_call_args(b, args, mut scope, mut errors, arguments)
+            match call_function(b, id.name, pos_vals, named_vals, scope.locale) {
+                .Some(result) => move result,
+                .None => {
+                    errors.push(FluentError.Resolver(ResolverError.Reference(reference_kind_of(expr))))
+                    FluentValue.Error
+                }
+            }
+        }
+        other => {
+            let tmp: std.text.Builder = std.text.Builder.with_capacity(32u64)
+            write_inline(b, args, mut scope, mut errors, mut tmp, other)
+            FluentValue.Str(tmp.finish())
+        }
+    }
+}

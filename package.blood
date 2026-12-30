@@ -1,0 +1,12 @@
+/// `fluent`: pure-Blood implementation of Mozilla Project Fluent (FTL 1.0)
+/// localization parser, typed AST, canonical serializer, CLDR cardinal & ordinal
+/// plural rules, built-in `NUMBER`/`DATETIME` formatters, and `FluentBundle`
+/// message resolver.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "fluent"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

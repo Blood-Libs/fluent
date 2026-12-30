@@ -1,0 +1,195 @@
+/// Parser, bundle, and resolver diagnostic error types for `fluent`.
+namespace fluent
+
+/// Classification of FTL syntax errors reported by the parser.
+@derive(Eq)
+pub enum ParseErrorKind {
+    ExpectedToken { token: str },
+    ExpectedCharRange { range: str },
+    ExpectedMessageField { entry_id: str },
+    ExpectedTermField { entry_id: str },
+    ForbiddenCallee,
+    MissingDefaultVariant,
+    MissingValue,
+    MultipleDefaultVariants,
+    MessageReferenceAsSelector,
+    TermReferenceAsSelector,
+    MessageAttributeAsSelector,
+    TermAttributeAsPlaceable,
+    UnterminatedStringLiteral,
+    PositionalArgumentFollowsNamed,
+    DuplicatedNamedArgument { name: str },
+    UnknownEscapeSequence { seq: str },
+    InvalidUnicodeEscapeSequence { seq: str },
+    UnbalancedClosingBrace,
+    ExpectedInlineExpression,
+    ExpectedSimpleExpressionAsSelector,
+    ExpectedLiteral,
+    MaxNestingDepthExceeded,
+}
+
+impl std.Show for ParseErrorKind {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .ExpectedToken { token } => s.push("Expected a token starting with \"$token\""),
+            .ExpectedCharRange { range } => s.push("Expected one of \"$range\""),
+            .ExpectedMessageField { entry_id } => s.push("Expected a message field for \"$entry_id\""),
+            .ExpectedTermField { entry_id } => s.push("Expected a term field for \"$entry_id\""),
+            .ForbiddenCallee => s.push("Callee is not allowed here"),
+            .MissingDefaultVariant => s.push("The select expression must have a default variant"),
+            .MissingValue => s.push("Expected a value"),
+            .MultipleDefaultVariants => s.push("A select expression can only have one default variant"),
+            .MessageReferenceAsSelector => s.push("Message references can't be used as a selector"),
+            .TermReferenceAsSelector => s.push("Term references can't be used as a selector"),
+            .MessageAttributeAsSelector => s.push("Message attributes can't be used as a selector"),
+            .TermAttributeAsPlaceable => s.push("Term attributes can't be used as a placeable"),
+            .UnterminatedStringLiteral => s.push("Unterminated string literal"),
+            .PositionalArgumentFollowsNamed => s.push("Positional arguments must come before named arguments"),
+            .DuplicatedNamedArgument { name } => s.push("The \"$name\" argument appears twice"),
+            .UnknownEscapeSequence { seq } => s.push("Unknown escape sequence: \\$seq"),
+            .InvalidUnicodeEscapeSequence { seq } => s.push("Invalid unicode escape sequence, \"$seq\""),
+            .UnbalancedClosingBrace => s.push("Unbalanced closing brace"),
+            .ExpectedInlineExpression => s.push("Expected an inline expression"),
+            .ExpectedSimpleExpressionAsSelector => s.push("Expected a simple expression as selector"),
+            .ExpectedLiteral => s.push("Expected a string or number literal"),
+            .MaxNestingDepthExceeded => s.push("Maximum nesting depth exceeded"),
+        }
+    }
+}
+
+/// Non-fatal FTL syntax error attached to a recovered `Entry.Junk` span.
+@derive(Eq)
+pub struct ParseError {
+    pub pos: Span,
+    pub slice: Option<Span>,
+    pub kind: ParseErrorKind,
+}
+
+impl std.Show for ParseError {
+    fn show(x: Self, mut s: str) {
+        std.Show.show(x.kind, mut s)
+    }
+}
+
+/// Result of error-recovering FTL parsing: always contains the recovered `Resource`
+/// alongside all accumulated `ParseError` diagnostics.
+@derive(Eq)
+pub struct ParseResult {
+    pub resource: Resource,
+    pub errors: Vec<ParseError>,
+}
+
+/// True when parsing completed without any syntax errors.
+pub fn ParseResult.is_ok(r: ParseResult) -> bool {
+    r.errors.is_empty()
+}
+
+/// Failure payload returned by strict `parse(source)` when one or more syntax errors occur.
+/// Retains the recovered `resource` so callers can inspect or recover even after failure.
+@derive(Eq)
+pub struct ParseErrors {
+    pub resource: Resource,
+    pub errors: Vec<ParseError>,
+}
+
+impl std.Show for ParseErrors {
+    fn show(x: Self, mut s: str) {
+        if x.errors.is_empty() {
+            s.push("FTL parse error")
+        } else {
+            std.Show.show(x.errors[0], mut s)
+        }
+    }
+}
+
+/// Kind of bundle entry involved in an overriding error.
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    Message,
+    Term,
+    Function,
+}
+
+/// Identifies the unresolved symbol in a `ResolverError.Reference`.
+@derive(Eq)
+pub enum ReferenceKind {
+    Function { id: str },
+    Message { id: str, attribute: Option<str> },
+    Term { id: str, attribute: Option<str> },
+    Variable { id: str },
+}
+
+impl std.Show for ReferenceKind {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Function { id } => s.push("Unknown function: $id()"),
+            .Message { id, attribute: .None } => s.push("Unknown message: $id"),
+            .Message { id, attribute: .Some(attr) } => s.push("Unknown attribute: $id.$attr"),
+            .Term { id, attribute: .None } => s.push("Unknown term: -$id"),
+            .Term { id, attribute: .Some(attr) } => s.push("Unknown attribute: -$id.$attr"),
+            .Variable { id } => s.push("Unknown variable: $$$id"),
+        }
+    }
+}
+
+/// Runtime errors produced while resolving a pattern or message in a `FluentBundle`.
+@derive(Eq)
+pub enum ResolverError {
+    Reference(ReferenceKind),
+    NoValue { id: str },
+    MissingDefault,
+    Cyclic,
+    TooManyPlaceables,
+}
+
+impl std.Show for ResolverError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Reference(kind) => std.Show.show(kind, mut s),
+            .NoValue { id } => s.push("No value: $id"),
+            .MissingDefault => s.push("No default"),
+            .Cyclic => s.push("Cyclical dependency detected"),
+            .TooManyPlaceables => s.push("Too many placeables"),
+        }
+    }
+}
+
+/// Unified diagnostic error emitted by `FluentBundle` operations.
+@derive(Eq)
+pub enum FluentError {
+    Overriding { kind: EntryKind, id: str },
+    Resolver(ResolverError),
+    Parser(ParseError),
+}
+
+impl std.Show for FluentError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Overriding { kind, id } => {
+                match kind {
+                    .Message => s.push("Attempt to override an existing message: \"$id\""),
+                    .Term => s.push("Attempt to override an existing term: \"-$id\""),
+                    .Function => s.push("Attempt to override an existing function: \"$id\""),
+                }
+            }
+            .Resolver(err) => std.Show.show(err, mut s),
+            .Parser(err) => std.Show.show(err, mut s),
+        }
+    }
+}
+
+/// Collection of `FluentError` values returned when a bundle operation fails.
+@derive(Eq)
+pub struct BundleErrors {
+    pub errors: Vec<FluentError>,
+}
+
+impl std.Show for BundleErrors {
+    fn show(x: Self, mut s: str) {
+        if x.errors.is_empty() {
+            s.push("Fluent bundle error")
+        } else {
+            std.Show.show(x.errors[0], mut s)
+        }
+    }
+}

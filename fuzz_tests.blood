@@ -1,0 +1,242 @@
+/// `std.Tape`-driven property and adversarial fuzzing tests for `fluent`:
+/// 1. Arbitrary token soups and UTF-8 strings NEVER trap in parser, serializer, unescaper, or bundle.
+/// 2. Generated valid FTL ASTs satisfy exact roundtrip `parse(serialize(ast)) == ast`
+///    and strict serializer idempotence `serialize(parse(serialize(ast))) == serialize(ast)`.
+/// 3. Arbitrary integers and floats NEVER trap in `PluralOperands` / `PluralRules` across locales.
+namespace fluent
+
+priv fn gen_ident_name(mut t: std.Tape, prefix: str) -> str {
+    let suffix: u64 = t.pick(8u64)
+    "$prefix-$suffix"
+}
+
+priv fn gen_inline_expr(mut t: std.Tape, depth: u64) -> InlineExpression {
+    let kind: u64 = if depth == 0u64 { t.pick(4u64) } else { t.pick(6u64) }
+    if kind == 0u64 {
+        let samples: [str; 5] = ["hello", "a \\\"b\\\"", "path\\\\x", "\\u0041", ""]
+        return InlineExpression.StringLiteral { value: samples[t.pick(5u64)].clone() }
+    }
+    if kind == 1u64 {
+        let nums: [str; 6] = ["0", "1", "-42", "3.14", "1.00", "-0.5"]
+        return InlineExpression.NumberLiteral { value: nums[t.pick(6u64)].clone() }
+    }
+    if kind == 2u64 {
+        return InlineExpression.VariableReference { id: Identifier.new(gen_ident_name(mut t, "var")) }
+    }
+    if kind == 3u64 {
+        let attr: Option<Identifier> = if t.bool() { .Some(Identifier.new("title")) } else { .None }
+        return InlineExpression.MessageReference { id: Identifier.new(gen_ident_name(mut t, "msg")), attribute: move attr }
+    }
+    if kind == 4u64 {
+        let pos: Vec<InlineExpression> = Vec.new()
+        pos.push(gen_inline_expr(mut t, depth - 1u64))
+        let named: Vec<NamedArgument> = Vec.new()
+        if t.bool() {
+            named.push(NamedArgument {
+                name: Identifier.new("minimumFractionDigits"),
+                value: InlineExpression.NumberLiteral { value: "2" },
+            })
+        }
+        return InlineExpression.FunctionReference {
+            id: Identifier.new("NUMBER"),
+            arguments: CallArguments { positional: move pos, named: move named },
+        }
+    }
+    let named_t: Vec<NamedArgument> = Vec.new()
+    if t.bool() {
+        named_t.push(NamedArgument {
+            name: Identifier.new("case"),
+            value: InlineExpression.StringLiteral { value: "nom" },
+        })
+    }
+    InlineExpression.TermReference {
+        id: Identifier.new(gen_ident_name(mut t, "term")),
+        attribute: .None,
+        arguments: if named_t.is_empty() {
+            .None
+        } else {
+            .Some(CallArguments { positional: Vec.new(), named: move named_t })
+        },
+    }
+}
+
+priv fn gen_pattern(mut t: std.Tape, depth: u64) -> Pattern {
+    if depth > 0u64 && t.pick(3u64) == 0u64 {
+        let variants: Vec<Variant> = Vec.with_capacity(2u64)
+        variants.push(Variant {
+            key: if t.bool() { VariantKey.Identifier { name: "one" } } else { VariantKey.NumberLiteral { value: "1" } },
+            value: gen_pattern(mut t, depth - 1u64),
+            default: false,
+        })
+        variants.push(Variant {
+            key: VariantKey.Identifier { name: "other" },
+            value: gen_pattern(mut t, depth - 1u64),
+            default: true,
+        })
+        return Pattern {
+            elements: [
+                PatternElement.Placeable {
+                    expression: Expression.Select {
+                        selector: InlineExpression.VariableReference { id: Identifier.new("count") },
+                        variants: move variants,
+                    },
+                },
+            ],
+        }
+    }
+    let elems: Vec<PatternElement> = Vec.with_capacity(3u64)
+    if t.bool() {
+        if t.bool() {
+            let prefixes: [str; 4] = ["Hello ", "Line one\nLine two ", "Item: ", "First\n\nSecond "]
+            elems.push(PatternElement.TextElement { value: prefixes[t.pick(4u64)].clone() })
+            elems.push(PatternElement.Placeable {
+                expression: Expression.Inline(gen_inline_expr(mut t, depth)),
+            })
+        } else {
+            let texts: [str; 4] = ["Hello", "Line one\nLine two", "Item", "First\n\nSecond"]
+            elems.push(PatternElement.TextElement { value: texts[t.pick(4u64)].clone() })
+        }
+    } else {
+        elems.push(PatternElement.Placeable {
+            expression: Expression.Inline(gen_inline_expr(mut t, depth)),
+        })
+        if t.bool() {
+            elems.push(PatternElement.TextElement { value: " suffix" })
+        }
+    }
+    Pattern { elements: move elems }
+}
+
+priv fn gen_resource(mut t: std.Tape) -> Resource {
+    let count: u64 = 1u64 + t.pick(5u64)
+    let body: Vec<Entry> = Vec.with_capacity(count)
+    for idx in 0u64..count {
+        let kind: u64 = t.pick(5u64)
+        if kind == 0u64 {
+            let attrs: Vec<Attribute> = Vec.new()
+            if t.bool() {
+                attrs.push(Attribute { id: Identifier.new("label"), value: gen_pattern(mut t, 0u64) })
+            }
+            let comment: Option<Comment> = if t.bool() {
+                .Some(Comment { content: ["note $idx"] })
+            } else {
+                .None
+            }
+            body.push(Entry.Message(Message {
+                id: Identifier.new("msg-$idx"),
+                value: .Some(gen_pattern(mut t, 1u64)),
+                attributes: move attrs,
+                comment: move comment,
+                span: Span.zero(),
+            }))
+        } else if kind == 1u64 {
+            body.push(Entry.Term(Term {
+                id: Identifier.new("term-$idx"),
+                value: gen_pattern(mut t, 0u64),
+                attributes: Vec.new(),
+                comment: .None,
+                span: Span.zero(),
+            }))
+        } else if kind == 2u64 {
+            body.push(Entry.Comment(Comment { content: ["standalone $idx"] }))
+        } else if kind == 3u64 {
+            body.push(Entry.GroupComment(Comment { content: ["group $idx"] }))
+        } else {
+            body.push(Entry.ResourceComment(Comment { content: ["resource $idx"] }))
+        }
+    }
+    Resource { body: move body }
+}
+
+test "tape property serializer roundtrip and idempotence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..8u64 {
+        let ast: Resource = gen_resource(mut t)
+        let s1: str = serialize(ast)
+        let parsed1: Resource = parse(s1)?
+        assert resource_eq_ast(parsed1, ast)
+        let s2: str = serialize(parsed1)
+        assert s1 == s2
+        let parsed2: Resource = parse(s2)?
+        assert resource_eq_ast(parsed1, parsed2)
+    }
+}
+
+test "tape fuzz adversarial ftl inputs never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let frags: [str; 36] = [
+        "a", "id", "-t", ".attr", "=", "{", "}", "->", "*[", "[", "]",
+        "(", ")", ",", ":", "$$x", "\"", "\\\"", "\\\\", "\\u0041", "\\u1",
+        "\\U01F600", "\\x", "\\u😀", "0", "-1.5", "1.", "#", "##", "###",
+        " ", "    ", "\n", "\r\n", "\r", "😀",
+    ]
+    let completed: u64 = 0u64
+    for _ in 0u64..20u64 {
+        let pieces: u64 = 1u64 + t.pick(24u64)
+        let buf: std.text.Builder = std.text.Builder.with_capacity(pieces * 4u64)
+        for _ in 0u64..pieces {
+            buf.push_str(frags[t.pick(36u64)])
+        }
+        let src: str = buf.finish()
+
+        let pr: ParseResult = parse_with_errors(src)
+        let rt: ParseResult = parse_runtime(src)
+        let ser: str = serialize(pr.resource)
+        let _ = serialize_with_options(pr.resource, SerializeOptions { with_junk: true })
+        let _ = parse_with_errors(ser)
+        let _ = unescape_unicode(src)
+
+        // Load recovered resource into a FluentBundle and resolve all messages safely
+        let bundle: FluentBundle = FluentBundle.new("ru")
+        bundle.add_resource_overriding(move rt.resource)
+        let args: FluentArgs = FluentArgs.new()
+        args.set_int("x", 3i64)
+        let errs: Vec<FluentError> = Vec.new()
+        let _ = bundle.format_message("a", .Some(args.clone()), mut errs)
+        let _ = bundle.format_message("id", .Some(args), mut errs)
+
+        completed += 1u64
+    }
+    assert completed == 20u64
+}
+
+test "tape fuzz arbitrary bytes utf8 lossy never trap parser" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let completed: u64 = 0u64
+    for _ in 0u64..16u64 {
+        let len: u64 = t.uint_span(0u64, 64u64)
+        let raw: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0u64..len {
+            raw.push(t.pick(256u64).to_u8())
+        }
+        let b: std.text.Builder = std.text.Builder.with_capacity(len)
+        b.push_utf8_lossy(raw.view_of())
+        let src: str = b.finish()
+        let pr: ParseResult = parse_with_errors(src)
+        let ser: str = serialize(pr.resource)
+        let reparsed: ParseResult = parse_with_errors(ser)
+        assert reparsed.resource.body.len() <= pr.resource.body.len() + 1u64
+        completed += 1u64
+    }
+    assert completed == 16u64
+}
+
+test "tape property plural rules never trap on arbitrary numbers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let locales: [str; 12] = [
+        "en-US", "pt-BR", "pt-PT", "es", "fr", "ru", "pl", "cs", "ar", "cy", "ja", "lv",
+    ]
+    for _ in 0u64..20u64 {
+        let loc: str = locales[t.pick(12u64)].clone()
+        let rtype: PluralRuleType = if t.bool() { PluralRuleType.Cardinal } else { PluralRuleType.Ordinal }
+        let pr: PluralRules = PluralRules.new(loc, rtype)
+
+        let n: i64 = t.int_span(-10_000_000i64, 10_000_000i64)
+        let c1: PluralCategory = pr.select_i64(n)
+        assert PluralCategory.from_str(c1.as_str()) == .Some(c1)
+
+        let f: f64 = n.to_f64() / 100.0
+        let c2: PluralCategory = pr.select_f64(f)
+        assert PluralCategory.from_str(c2.as_str()) == .Some(c2)
+    }
+}

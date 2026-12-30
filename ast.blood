@@ -1,0 +1,227 @@
+/// Abstract Syntax Tree (AST) for Fluent Translation List (FTL 1.0) resources.
+///
+/// Mirrors the official Project Fluent AST (`Resource`, `Entry`, `Message`, `Term`,
+/// `Attribute`, `Pattern`, `PatternElement`, `Expression`, `InlineExpression`,
+/// `Variant`, `VariantKey`, `CallArguments`, `NamedArgument`, `Comment`, `Identifier`),
+/// with full structural equality helpers (`resource_eq_ast`, etc.) that ignore byte spans
+/// for canonical roundtrip verification.
+namespace fluent
+
+/// Root node of a parsed FTL resource.
+@derive(Eq)
+pub struct Resource {
+    pub body: Vec<Entry>,
+}
+
+/// Construct an empty `Resource`.
+pub fn Resource.empty() -> Resource {
+    Resource { body: Vec.new<Entry>() }
+}
+
+/// A top-level entry inside a `Resource`.
+@derive(Eq)
+pub enum Entry {
+    Message(Message),
+    Term(Term),
+    Comment(Comment),
+    GroupComment(Comment),
+    ResourceComment(Comment),
+    Junk { content: str, span: Span },
+}
+
+/// A public localization message (`id = value` and/or `.attr = value`).
+@derive(Eq)
+pub struct Message {
+    pub id: Identifier,
+    pub value: Option<Pattern>,
+    pub attributes: Vec<Attribute>,
+    pub comment: Option<Comment>,
+    pub span: Span,
+}
+
+/// Borrow an attribute pattern by name from a `Message`.
+pub fn Message.get_attribute_view(m: Message, name: str) -> Option<view Attribute> {
+    for i in 0u64..m.attributes.len() {
+        if m.attributes[i].id.name == name {
+            return m.attributes.get_view(i)
+        }
+    }
+    .None
+}
+
+/// A private localization term (`-id = value` with optional `.attr = value`).
+@derive(Eq)
+pub struct Term {
+    pub id: Identifier,
+    pub value: Pattern,
+    pub attributes: Vec<Attribute>,
+    pub comment: Option<Comment>,
+    pub span: Span,
+}
+
+/// Borrow an attribute pattern by name from a `Term`.
+pub fn Term.get_attribute_view(t: Term, name: str) -> Option<view Attribute> {
+    for i in 0u64..t.attributes.len() {
+        if t.attributes[i].id.name == name {
+            return t.attributes.get_view(i)
+        }
+    }
+    .None
+}
+
+/// A single- or multi-line FTL comment (`#`, `##`, or `###`).
+@derive(Eq)
+pub struct Comment {
+    pub content: Vec<str>,
+}
+
+/// A keyed attribute (`.name = pattern`) attached to a `Message` or `Term`.
+@derive(Eq)
+pub struct Attribute {
+    pub id: Identifier,
+    pub value: Pattern,
+}
+
+/// An FTL identifier (`[a-zA-Z][a-zA-Z0-9_-]*`).
+@derive(Eq)
+pub struct Identifier {
+    pub name: str,
+}
+
+/// Construct an `Identifier`.
+pub fn Identifier.new(name: str) -> Identifier {
+    Identifier { name: name.clone() }
+}
+
+/// The value of a `Message`, `Term`, `Attribute`, or `Variant`.
+@derive(Eq)
+pub struct Pattern {
+    pub elements: Vec<PatternElement>,
+}
+
+/// A single element within a `Pattern`: literal text or a `{ ... }` placeable.
+@derive(Eq)
+pub enum PatternElement {
+    TextElement { value: str },
+    Placeable { expression: Expression },
+}
+
+/// A branch inside a `Select` expression (`[key] pattern` or `*[key] pattern`).
+@derive(Eq)
+pub struct Variant {
+    pub key: VariantKey,
+    pub value: Pattern,
+    pub default: bool,
+}
+
+/// The selector key of a `Variant`: either an identifier (e.g. `one`, `other`) or a number literal.
+@derive(Eq)
+pub enum VariantKey {
+    Identifier { name: str },
+    NumberLiteral { value: str },
+}
+
+/// Positional and named arguments passed to a function or parameterized term call.
+@derive(Eq)
+pub struct CallArguments {
+    pub positional: Vec<InlineExpression>,
+    pub named: Vec<NamedArgument>,
+}
+
+/// Construct empty `CallArguments`.
+pub fn CallArguments.empty() -> CallArguments {
+    CallArguments {
+        positional: Vec.new<InlineExpression>(),
+        named: Vec.new<NamedArgument>(),
+    }
+}
+
+/// A `name: literal` named argument inside `CallArguments`.
+@derive(Eq)
+pub struct NamedArgument {
+    pub name: Identifier,
+    pub value: InlineExpression,
+}
+
+/// An expression inside a `{ ... }` placeable: either an inline expression or a select expression.
+@derive(Eq)
+pub enum Expression {
+    Select {
+        selector: InlineExpression,
+        variants: Vec<Variant>,
+    },
+    Inline(InlineExpression),
+}
+
+/// Expressions allowed inline inside placeables, selectors, and call arguments.
+@derive(Eq)
+pub enum InlineExpression {
+    StringLiteral { value: str },
+    NumberLiteral { value: str },
+    FunctionReference {
+        id: Identifier,
+        arguments: CallArguments,
+    },
+    MessageReference {
+        id: Identifier,
+        attribute: Option<Identifier>,
+    },
+    TermReference {
+        id: Identifier,
+        attribute: Option<Identifier>,
+        arguments: Option<CallArguments>,
+    },
+    VariableReference {
+        id: Identifier,
+    },
+    Placeable {
+        expression: Box<Expression>,
+    },
+}
+
+/// Structural equality of two `Resource` trees ignoring byte `Span` offsets.
+pub fn resource_eq_ast(a: Resource, b: Resource) -> bool {
+    if a.body.len() != b.body.len() {
+        return false
+    }
+    for i in 0u64..a.body.len() {
+        if !entry_eq_ast(a.body[i], b.body[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Structural equality of two `Entry` nodes ignoring byte `Span` offsets.
+pub fn entry_eq_ast(a: Entry, b: Entry) -> bool {
+    match (a, b) {
+        (.Message(ma), .Message(mb)) => {
+            ma.id == mb.id
+                && ma.value == mb.value
+                && ma.attributes == mb.attributes
+                && ma.comment == mb.comment
+        }
+        (.Term(ta), .Term(tb)) => {
+            ta.id == tb.id
+                && ta.value == tb.value
+                && ta.attributes == tb.attributes
+                && ta.comment == tb.comment
+        }
+        (.Comment(ca), .Comment(cb)) => ca == cb,
+        (.GroupComment(ca), .GroupComment(cb)) => ca == cb,
+        (.ResourceComment(ca), .ResourceComment(cb)) => ca == cb,
+        (.Junk { content: ca, .. }, .Junk { content: cb, .. }) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Clone a `Resource` with all `Entry.Junk` entries removed.
+pub fn resource_without_junk(res: Resource) -> Resource {
+    let body: Vec<Entry> = Vec.with_capacity(res.body.len())
+    for i in 0u64..res.body.len() {
+        if !(res.body[i] is .Junk { .. }) {
+            body.push(res.body[i].clone())
+        }
+    }
+    Resource { body: move body }
+}

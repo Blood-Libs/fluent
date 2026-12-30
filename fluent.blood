@@ -1,0 +1,31 @@
+/// `fluent`: pure-Blood implementation of Mozilla Project Fluent (FTL 1.0).
+///
+/// Modules in `namespace fluent`:
+/// - `span.blood`: byte-offset `Span` and pure deterministic SipHash key
+/// - `ast.blood`: complete FTL 1.0 typed AST (`Resource`, `Message`, `Term`, `Pattern`, ...)
+/// - `errors.blood`: `ParseError`, `ResolverError`, `FluentError`, `BundleErrors`
+/// - `unicode.blood`: fast `\"`, `\\`, `\uXXXX`, `\UXXXXXX` unescaper
+/// - `parser.blood`: byte-sliced FTL 1.0 parser with error recovery (`parse`, `parse_with_errors`, `parse_runtime`)
+/// - `serializer.blood`: canonical AST → FTL serializer (`serialize`, `serialize_with_options`, `serialize_into`)
+/// - `plurals.blood`: Unicode CLDR cardinal & ordinal plural rules (`PluralRules`, `PluralOperands`, `Locale`)
+/// - `value.blood`: `FluentValue`, `FluentNumber`, `FluentArgs` (`std.SecureMap`)
+/// - `builtins.blood`: built-in `NUMBER` and `DATETIME` functions
+/// - `bundle.blood`: `FluentBundle`, pattern/message/attribute resolver, BiDi isolation, cycle & Billion Laughs guards
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies.
+namespace fluent
+
+/// Convenience one-shot helper: parse FTL source into a single-locale `FluentBundle`
+/// with BiDi isolation enabled (`use_isolating: true`) and return any parse/override errors.
+pub fn bundle_from_ftl(locale: str, source: str) -> (FluentBundle, Vec<FluentError>) {
+    let b: FluentBundle = FluentBundle.new(locale)
+    let errs: Vec<FluentError> = Vec.new()
+    try {
+        b.add_ftl(source)?
+    } catch {
+        BundleErrors { errors } => {
+            errs = move errors
+        }
+    }
+    (move b, move errs)
+}
