@@ -1,0 +1,32 @@
+# fluent (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Mozilla Project Fluent (FTL 1.0) parser, AST, serializer, CLDR 45+ locale plurals, and FluentBundle resolver
+
+- Version: v0.2.0
+- Package name: fluent
+- Install: `blood pkg add github:Blood-Libs/fluent@v0.2.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/fluent
+- Docs: https://blood-libs.github.io/fluent/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.074 ms vs Rust 0.100 ms (1.34x Rust/Blood)
+- WASM32: Blood 0.137 ms vs Rust 0.147 ms
+- Native ELF: Blood 375.2 KiB vs Rust 514.1 KiB (-27%)
+- Peak RSS: Blood 2144 KiB vs Rust 2468 KiB (-13%)
+
+## Modules (11 source files, 7408 LOC, 17 pub fn)
+- `ast.blood` (227 LOC, 3 pub fn, 15 pub types)
+- `builtins.blood` (485 LOC, 2 pub fn, 0 pub types)
+- `bundle.blood` (1429 LOC, 0 pub fn, 6 pub types)
+- `errors.blood` (195 LOC, 0 pub fn, 9 pub types)
+- `fluent.blood` (31 LOC, 1 pub fn, 0 pub types)
+- `parser.blood` (1463 LOC, 3 pub fn, 1 pub types)
+- `plurals.blood` (809 LOC, 0 pub fn, 5 pub types)
+- `serializer.blood` (383 LOC, 3 pub fn, 1 pub types)
+- `span.blood` (43 LOC, 0 pub fn, 1 pub types)
+- `unicode.blood` (114 LOC, 2 pub fn, 0 pub types)
+- `value.blood` (774 LOC, 3 pub fn, 5 pub types)
