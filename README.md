@@ -1,7 +1,7 @@
 # fluent
 
 <!-- blood-libs:header:start -->
-<p align="left"><a href="https://github.com/Blood-Libs/fluent/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/fluent/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+<p align="left"><a href="https://github.com/Blood-Libs/fluent/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/fluent/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"> <a href="https://nerdofertas.com/"><img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/sponsor-nerd-ofertas.svg" alt="sponsor: Nerd Ofertas"></a></p>
 
 > **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/fluent@v0.2.0`
 > **Docs & Benchmarks:** [blood-libs.github.io/fluent/](https://blood-libs.github.io/fluent/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Text, Unicode & Templates
@@ -187,6 +187,22 @@ Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3
 
 > **Honest note:** With small-map linear `FluentArgs` (`<= 8` entries, auto-promoting to `SecureMap`), zero-alloc inline `Scope`, cached CLDR `PluralRules`, and zero-clone variable/select resolution, Blood beats Mozilla's `fluent-rs` by **1.34× natively** (`0.074 ms` vs `0.100 ms`) and **1.07× faster in WASM32**, with -27% ELF and -13% RSS.
 <!-- blood-libs:benchmarks:end -->
+
+<!-- blood-libs:sponsor:start -->
+## Sponsor
+
+<p align="center">
+  <a href="https://nerdofertas.com/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/sponsor-strip-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/sponsor-strip-light.svg">
+      <img alt="Maintained and sponsored by Nerd Ofertas (nerdofertas.com)" src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/sponsor-strip-light.svg" width="100%">
+    </picture>
+  </a>
+</p>
+
+Maintained and sponsored by [Nerd Ofertas](https://nerdofertas.com/).
+<!-- blood-libs:sponsor:end -->
 
 ## License & Attribution
 
