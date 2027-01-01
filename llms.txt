@@ -30,3 +30,6 @@
 - `span.blood` (43 LOC, 0 pub fn, 1 pub types)
 - `unicode.blood` (114 LOC, 2 pub fn, 0 pub types)
 - `value.blood` (774 LOC, 3 pub fn, 5 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
